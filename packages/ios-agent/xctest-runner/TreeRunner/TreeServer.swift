@@ -7,13 +7,16 @@ import XCTest
 // (no Simulator.app window required — the tapflow headless path).
 //
 // Routes:
-//   GET /health                     → "ok" (readiness probe)
-//   GET /tree?bundleId=<id>         → the app's XCUIApplication.debugDescription (text)
+//   GET /health                     → the token the host passed, or "ok" without one (readiness probe)
+//   GET /tree?bundleId=<id>         → `TAPFLOW_INTERFACE_ORIENTATION <UIInterfaceOrientation or 0>`, then the app's
+//                                     XCUIApplication.debugDescription (text)
 final class TreeServer {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "dev.tapflow.treeserver")
+    private let token: String
 
-    init(port: UInt16) throws {
+    init(port: UInt16, token: String) throws {
+        self.token = token
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
@@ -33,13 +36,23 @@ final class TreeServer {
             conn.start(queue: self.queue)
             self.receive(conn, buffer: Data())
         }
-        // Surface a bind failure (e.g. port held by a stale runner) immediately by
+        // Surface a bind failure immediately by
         // exiting — otherwise the process stays alive looking "ready" and the host
         // only fails after the full 90s /health poll.
-        listener.stateUpdateHandler = { state in
-            if case .failed(let error) = state {
+        listener.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                // Announced only once bound, with the port the kernel gave (the host passes 0), because the host
+                // talks to nothing but the port this line names. Printed before the bind, as it once was, a runner
+                // that lost its port still announced it, and the host then read another simulator's tree from
+                // whoever held it.
+                print("TAPFLOW_TREE_READY port=\(self?.listener.port?.rawValue ?? 0)")
+                fflush(stdout)
+            case .failed(let error):
                 FileHandle.standardError.write(Data("tree server failed to bind: \(error)\n".utf8))
                 exit(1)
+            default:
+                break
             }
         }
         listener.start(queue: queue)
@@ -66,23 +79,42 @@ final class TreeServer {
         let path = parts.count >= 2 ? String(parts[1]) : "/"
         // XCUITest snapshot access must run on the main thread.
         DispatchQueue.main.async {
-            let (status, body) = Self.route(path)
+            let (status, body) = Self.route(path, token: self.token)
             self.respond(conn, status: status, body: body)
         }
     }
 
-    private static func route(_ path: String) -> (String, String) {
+    private static func route(_ path: String, token: String) -> (String, String) {
         if path.hasPrefix("/health") {
-            return ("200 OK", "ok")
+            // The token tells the host this is the runner it started, not one another agent left on the port.
+            return ("200 OK", token.isEmpty ? "ok" : token)
         }
         if path.hasPrefix("/tree") {
             guard let bundleId = query(path, "bundleId"), !bundleId.isEmpty else {
                 return ("400 Bad Request", "missing bundleId")
             }
             let app = XCUIApplication(bundleIdentifier: bundleId)
-            return ("200 OK", app.debugDescription)
+            // The app's own interface orientation, which the tree's frames are in. Touches go to the portrait
+            // framebuffer, so this — not the device's held orientation — is what turns a tree point into a touch
+            // point (a portrait-locked app stays portrait on a turned device). Read as WebDriverAgent does, through a
+            // private XCUIApplication property, and only once the app is up: while it is still starting, the tree is
+            // a "not found" query chain and the getter has no app to ask. Read on both sides of the tree, and 0 when
+            // the two differ — a turn caught mid-way is no information, not the wrong one. One line ahead of the tree.
+            // `state` is public and asks nothing of the app; the private getter is only reached past it.
+            let up = app.state == .runningForeground
+            let before = up ? Self.interfaceOrientation(app) : 0
+            let tree = app.debugDescription
+            let orientation = up && tree.contains("Element subtree:") && before == Self.interfaceOrientation(app) ? before : 0
+            return ("200 OK", "TAPFLOW_INTERFACE_ORIENTATION \(orientation)\n" + tree)
         }
         return ("404 Not Found", "unknown route")
+    }
+
+    /// UIInterfaceOrientation (1 portrait, 2 upside down, 3 landscape right, 4 landscape left), or 0 when the
+    /// runtime has no such property — guarded, so a missing getter answers 0 rather than raising.
+    private static func interfaceOrientation(_ app: XCUIApplication) -> Int {
+        guard app.responds(to: NSSelectorFromString("interfaceOrientation")) else { return 0 }
+        return (app.value(forKey: "interfaceOrientation") as? Int) ?? 0
     }
 
     private static func query(_ path: String, _ key: String) -> String? {

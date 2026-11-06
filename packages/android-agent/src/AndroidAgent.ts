@@ -5,11 +5,13 @@ import type {
   AndroidButton, BootAbandonReason, ClipboardErrorPayload, Device, DeviceAgent,
   NetworkControlCapability, NetworkStatePayload, UIElement,
 } from '@tapflowio/agent-core'
-import { formFactorOf } from './avdConfig.js'
+import { avdRotationLockMemory, formFactorOf, osVersionOf, type RotationLockMemory } from './avdConfig.js'
 import type {
-  AgentControlOutbound, ClipboardReplyBody, OpenUrlReplyBody,
-  AppInstallReplyBody, AppLaunchReplyBody, AppClearStateReplyBody, DevicePosture, FormFactor,
+  AgentControlOutbound, AgentDevicesApplied, DeviceReport, ClipboardReplyBody, OpenUrlReplyBody,
+  AppInstallReplyBody, AppLaunchReplyBody, AppLaunchToAgent, LaunchOptions, AppClearStateReplyBody, DevicePosture, FormFactor, RunResetReport, RunResetRequest,
+  InputPinchStart, InputTouchStart, PointSpace,
 } from '@tapflowio/protocol'
+import { appliedKeys, compactLaunchOptions, launchOptionsProblem } from '@tapflowio/protocol/launch'
 import fs from 'fs'
 import path from 'path'
 import { tmpdir } from 'os'
@@ -43,6 +45,11 @@ import {
   CODEC_H264,
   CODEC_AUDIO,
   sendAudioYieldingToVideo,
+  resetApps,
+  runResetSteps,
+  RUN_RESET_BUDGET_MS,
+  type RunResetStep,
+  DeviceListWatcher,
 } from '@tapflowio/agent-core/utils'
 import { execFile } from 'child_process'
 import { AdbWrapper } from './AdbWrapper.js'
@@ -70,7 +77,7 @@ const logger = createLogger('android-agent')
 // actually works on a given image is per device, and `network:state.available` carries that — the
 // split the protocol documents. Added last, after the handler and the boot-time reset, because the
 // string on its own is what puts a control on screen.
-const AGENT_CAPABILITIES: AgentCapability[] = ['clipboard', 'full-reset', 'network-control', 'build-download']
+const AGENT_CAPABILITIES: AgentCapability[] = ['clipboard', 'full-reset', 'network-control', 'build-download', 'launch-options', 'touch-cancel']
 
 // Parse H.264 SPS NAL unit to extract frame dimensions.
 // scrcpy sends a new SPS (inside an IDR keyframe) whenever the capture size changes —
@@ -142,6 +149,18 @@ const METRICS_SAMPLE_GAP_MS = 300
 // never commits should still end with an honest report rather than a spinner.
 const POSTURE_COMMIT_POLL_MS = 50
 const POSTURE_COMMIT_TIMEOUT_MS = 3_000
+// Folding puts up a keyguard (`dismissFoldKeyguard`). Measured on a Pixel 9 Pro Fold, it is already up at the read that
+// sees the commit (~0.3 s after the write), and the read itself is ~55ms. The wait is a second rather than a hair over
+// that one measurement: a keyguard that comes up after it is missed, and the flow's next step then fails behind it, on
+// a Mac slower than the one measured. Only a fold pays it in full, and only where no keyguard comes at all (a real
+// device, Android 14 and older); where one comes, the wait ends when it does.
+const KEYGUARD_POLL_MS = 50
+const KEYGUARD_APPEAR_MS = 1_000
+const KEYGUARD_DISMISS_MS = 1_000
+// `emu rotate` lands at once (the next gRPC frame came 53 ms later, measured); the console read that confirms it
+// is tens of ms. The stop is for an emulator that took the command and did not turn.
+const BODY_TURN_POLL_MS = 50
+const BODY_TURN_SETTLE_MS = 2_000
 
 const SKIN_DEGREES: Record<SkinRotation, 0 | 90 | 180 | 270> = {
   PORTRAIT: 0,
@@ -303,6 +322,12 @@ interface DeviceState {
   /** The skin orientation the last frame reported, so a reconcile triggered by something other
    *  than a frame — a rotation, the watcher — can still compute the correction. */
   skin: SkinRotation | null
+  /** How far the emulator's body is turned clockwise, from the console accelerometer — read at boot and after a
+   *  turn, so a chrome sent before the first frame (which carries the skin) already says where the body is. */
+  body: 0 | 90 | 180 | 270 | null
+  /** The newest frame's size and skin, recorded the moment it arrives — not when a reconcile commits it. A reconcile
+   *  reads this when it starts, whoever asked for it: see `startReconcile`. */
+  latestFrame: { w: number; h: number; skin: SkinRotation | null } | null
   /** The size the **emulator** has display 0 configured at, which is what it divides injected
    *  touch pixels by — see `EmulatorGrpcClient.getDisplaySize`. Not the panel the guest is drawing
    *  on: on a foldable those differ, and this is the one input is measured in. Read once per
@@ -337,6 +362,8 @@ interface PointerControl {
   touchDown(pointerId: number, x: number, y: number): void | Promise<void>
   touchMove(pointerId: number, x: number, y: number): void | Promise<void>
   touchUp(pointerId: number, x?: number, y?: number): void | Promise<void>
+  /** Lift the touch as cancelled, so the app does not take it for a tap — or with an up where the backend cannot. */
+  touchCancel(pointerId: number, x?: number, y?: number): void | Promise<void>
   pinchStart(x1: number, y1: number, x2: number, y2: number): void | Promise<void>
   pinchMove(x1: number, y1: number, x2: number, y2: number): void | Promise<void>
   pinchEnd(): void | Promise<void>
@@ -352,6 +379,10 @@ export function pickAndroidBackend(serial: string, env: NodeJS.ProcessEnv = proc
 }
 
 export interface AndroidAgentOptions {
+  /** How often the device list is re-read for a relay that takes updates. Injectable for tests. */
+  deviceRereadMs?: number
+  /** An AVD's Android version by name, for one that is not running. Defaults to its system image (`avdConfig`). */
+  avdOsVersion?: (avdName: string) => string | undefined
   fps?: number
   /** AVD name or emulator serial to expose. Omit to expose all detected devices. */
   deviceFilter?: string
@@ -366,7 +397,15 @@ export interface AndroidAgentOptions {
   lean?: boolean
   /** An AVD's form factor by name, for `agent:register`. Defaults to reading its config.ini (`avdConfig`). */
   avdFormFactor?: (avdName: string) => FormFactor | undefined
+  /** Each run reset command's bound, in ms. `RUN_RESET_CMD_TIMEOUT_MS` by default; injectable for tests. */
+  runResetCmdTimeoutMs?: number
+  /** Which AVDs have had their rotation lock freed once. Beside each AVD by default (`avdRotationLockMemory`);
+   *  never the real AVD directories under vitest. */
+  rotationLockMemory?: RotationLockMemory
 }
+
+/** One `pm clear` or clipboard write of a run reset. */
+const RUN_RESET_CMD_TIMEOUT_MS = 10_000
 
 // Everything inside the per-device clipboard section must be bounded, or one stuck call wedges
 // every later copy/paste on that device. gRPC carries its own deadline; adb does not (and a
@@ -469,6 +508,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
   private releaseStallWatch: (() => void) | null = null
   private relayUrl: string | null = null
   private resourcesTimer: ReturnType<typeof setInterval> | null = null
+  private resourcesInFlight: WebSocket | null = null
   private readonly resources = createResourceSampler()
   private _stopping = false
   private _reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -478,8 +518,16 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
   private readonly reconnectDelays: number[]
   private readonly token?: string
   private readonly handshakeTimeoutMs: number
+  private readonly runResetCmdTimeoutMs: number
   private readonly lean: boolean
   private readonly avdFormFactor: (avdName: string) => FormFactor | undefined
+  private readonly avdOsVersion: (avdName: string) => string | undefined
+  /** What each AVD's config says, read once per AVD per connection. The re-read runs every 30 s and the config does
+   *  not change under a running agent; a new connection reads it again, which covers an AVD recreated in between. */
+  private avdInfo = new Map<string, { formFactor?: FormFactor; osVersion?: string }>()
+  /** Re-reads the device list for a relay that takes `agent:devices` (#1085). */
+  private readonly deviceWatcher: DeviceListWatcher
+  private readonly rotationLock: RotationLockMemory
   /** How long a shutdown whose kill failed watches for the emulator to finish exiting. A field so tests can
    *  shorten it — see `handleDeviceShutdown` for why it waits at all. */
   private shutdownSettleMs = 3_000
@@ -490,8 +538,20 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     this.deviceFilter = options.deviceFilter
     this.token = options.token
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 10_000
+    this.runResetCmdTimeoutMs = options.runResetCmdTimeoutMs ?? RUN_RESET_CMD_TIMEOUT_MS
     this.lean = options.lean ?? false
     this.avdFormFactor = options.avdFormFactor ?? ((name) => formFactorOf(name))
+    // Never the developer's real AVDs under vitest: a suite's expectations would follow whatever images this Mac has.
+    this.avdOsVersion = options.avdOsVersion ?? (process.env.VITEST ? () => undefined : (name) => osVersionOf(name))
+    // `peekDevices`, not `listDevices`: the re-read must not sync the serial map a boot is relying on.
+    this.deviceWatcher = new DeviceListWatcher({
+      read: async () => this.offerDevices(await this.adb.peekDevices()),
+      send: (devices) => { if (this.ws) this.sendOn(this.ws, { type: 'agent:devices', devices }) },
+      onReadError: (e) => logger.debug(`device list re-read failed, trying again later: ${e instanceof Error ? e.message : String(e)}`),
+      intervalMs: options.deviceRereadMs,
+    })
+    this.rotationLock = options.rotationLockMemory
+      ?? (process.env.VITEST ? { freed: () => true, markFreed: () => {}, forget: () => {} } : avdRotationLockMemory)
     this.reconnectDelays = options.reconnectDelays ?? [1000, 2000, 4000, 8000, 16000, 30000]
     // No-op under vitest so the suite never spawns real `caffeinate` processes.
     this.sleepBlocker = options.sleepBlocker ?? (process.env.VITEST ? { acquire() {}, release() {} } : createSleepBlocker())
@@ -518,10 +578,8 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     this._stopping = false
     if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null }
     this.relayUrl = relayUrl
-    const allDevices = await this.adb.listDevices()
-    const devices = this.deviceFilter
-      ? allDevices.filter((d) => d.name === this.deviceFilter || d.id === this.deviceFilter)
-      : allDevices
+    this.avdInfo.clear()
+    const offered = this.offerDevices(await this.adb.listDevices())
 
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(relayUrl, this.wsClientOptions())
@@ -543,21 +601,12 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
           capabilities: AGENT_CAPABILITIES,
           agentId: getMachineId(),
           agentName: os.hostname(),
-          devices: devices.map((d) => ({
-            id: d.id,
-            name: d.name,
-            platform: d.platform,
-            status: d.status,
-            osVersion: d.osVersion,
-            // Read here and nowhere else — `listDevices` runs in the boot and refresh paths too, and
-            // the config does not change while the agent is connected.
-            formFactor: this.avdFormFactor(d.name),
-          })),
+          devices: offered,
         })
       })
 
       ws.once('message', (data) => {
-        let msg: { type?: string; registeredSessions?: unknown }
+        let msg: { type?: string; registeredSessions?: unknown; features?: unknown }
         try {
           msg = JSON.parse(data.toString())
         } catch {
@@ -577,7 +626,13 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
           )
           ws.on('message', (d) => {
             try {
-              const m = JSON.parse(d.toString()) as { type?: unknown; sessionId?: unknown }
+              const m = JSON.parse(d.toString()) as { type?: unknown; sessionId?: unknown; added?: unknown; removed?: unknown }
+              // The one relay message that names no session: it is about the device list as a whole.
+              if (m.type === 'agent:devices-applied') {
+                const applied = m as AgentDevicesApplied
+                this.applyDevices(applied.added ?? [], applied.removed ?? [])
+                return
+              }
               // Every type `handleRelayMessage` dispatches is session-scoped, and the relay resolves the
               // session before forwarding — so a message without one did not come from that path. Rejecting
               // it here is what lets the dispatcher declare `sessionId: string` instead of threading an
@@ -586,8 +641,10 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
               this.handleRelayMessage(m as { type: string; sessionId: string; requestId?: string; payload?: unknown })
             } catch { /* ignore malformed */ }
           })
-          this.reportResources()
-          this.resourcesTimer = setInterval(() => this.reportResources(), 5000)
+          void this.reportResources()
+          this.resourcesTimer = setInterval(() => { void this.reportResources() }, 5000)
+          // Only a relay that said it takes `agent:devices`; see the same line in IOSAgent.
+          if (Array.isArray(msg.features) && msg.features.includes('device-updates')) this.deviceWatcher.start(offered)
           this.lastPingAt = null
           this.lastSocketError = undefined
           ws.on('ping', () => { this.lastPingAt = Date.now() })
@@ -629,6 +686,46 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     })
   }
 
+  /**
+   * What this agent offers the relay out of `allDevices`: the `--device` filter, and what each AVD's config says — its
+   * form factor, and its version when the emulator is not running to say it (#1085). Shared by the register and the
+   * periodic re-read, so the two cannot offer different lists.
+   */
+  private offerDevices(allDevices: Device[]): DeviceReport[] {
+    const devices = this.deviceFilter
+      ? allDevices.filter((d) => d.name === this.deviceFilter || d.id === this.deviceFilter)
+      : allDevices
+    return devices.map((d) => {
+      let info = this.avdInfo.get(d.name)
+      if (!info) {
+        info = { formFactor: this.avdFormFactor(d.name), osVersion: this.avdOsVersion(d.name) }
+        this.avdInfo.set(d.name, info)
+      }
+      return {
+        id: d.id,
+        name: d.name,
+        platform: d.platform,
+        status: d.status,
+        // A running emulator's own answer wins over what its image was built as.
+        osVersion: d.osVersion ?? info.osVersion,
+        formFactor: info.formFactor,
+      }
+    })
+  }
+
+  /** The relay made sessions for devices that appeared and removed the ones for devices that left (#1085). A removed
+   *  session had nobody on it, so its state is retired as a reconnect retires it. */
+  private applyDevices(added: Array<{ deviceId: string; sessionId: string }>, removed: Array<{ deviceId: string; sessionId: string }>): void {
+    for (const { sessionId } of removed) {
+      const state = this.deviceStates.get(sessionId)
+      if (!state) continue
+      this.bumpBootSeq(state, 'shut-down')
+      this.cleanupDeviceState(state)
+      this.deviceStates.delete(sessionId)
+    }
+    this.initDeviceStates(added.filter(({ sessionId }) => !this.deviceStates.has(sessionId)))
+  }
+
   private initDeviceStates(
     registeredSessions: Array<{ deviceId: string; sessionId: string }>,
   ): void {
@@ -651,6 +748,8 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
         rotation: null,
         streamRotation: 0,
         skin: null,
+        body: null,
+        latestFrame: null,
         touchRange: null,
         posturing: false,
         screenWatch: null,
@@ -674,6 +773,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     this._stopping = true
     if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null }
     if (this.resourcesTimer) { clearInterval(this.resourcesTimer); this.resourcesTimer = null }
+    this.deviceWatcher.stop()
     for (const state of this.deviceStates.values()) {
       this.bumpBootSeq(state, 'relay-lost')
       this.cleanupDeviceState(state)
@@ -691,6 +791,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
   private _scheduleReconnect(loss?: RelayLoss): void {
     if (this._stopping) return
     if (this.resourcesTimer) { clearInterval(this.resourcesTimer); this.resourcesTimer = null }
+    this.deviceWatcher.stop()
     for (const state of this.deviceStates.values()) {
       // **Invalidate any boot still in flight, which this agent did not do until now.** The map is dropped
       // just below, but a `handleDeviceBoot` awaiting the emulator holds its own reference and its seq
@@ -725,22 +826,37 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     }, delay)
   }
 
-  private reportResources(): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return
-    const bootedCount = Array.from(this.deviceStates.values()).filter((s) => s.scrcpySession !== null || s.emulatorVideo !== null).length
-    const slotsTotal = this.deviceStates.size
-    const { memUsedMB, memTotalMB } = this.resources.getMemoryUsage()
-    this.sendOn(this.ws, {
-      type: 'agent:resources',
-      resources: {
-        cpuPercent: this.resources.getCpuPercent(),
-        memUsedMB,
-        memTotalMB,
-        slotsAvailable: Math.max(0, slotsTotal - bootedCount),
-        slotsTotal,
-        reportedAt: Date.now(),
-      },
-    })
+  /** Samples off the event loop, then reports. One sample at a time per socket, so a slow one (bounded by its
+   *  1 s timeout) is not stacked by the next tick; keyed by socket, so a reconnect is not skipped behind the
+   *  old socket's sample. Slots and the clock are read after the sample, when the report leaves. */
+  private async reportResources(): Promise<void> {
+    const ws = this.ws
+    if (!ws || ws.readyState !== WebSocket.OPEN || this.resourcesInFlight === ws) return
+    this.resourcesInFlight = ws
+    try {
+      const [{ memUsedMB, memTotalMB }, memoryPressure] = await Promise.all([
+        this.resources.getMemoryUsage(),
+        this.resources.getMemoryPressure(),
+      ])
+      // A reconnect while sampling replaced the socket: this report has nowhere to go.
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return
+      const bootedCount = Array.from(this.deviceStates.values()).filter((s) => s.scrcpySession !== null || s.emulatorVideo !== null).length
+      const slotsTotal = this.deviceStates.size
+      this.sendOn(ws, {
+        type: 'agent:resources',
+        resources: {
+          cpuPercent: this.resources.getCpuPercent(),
+          memUsedMB,
+          memTotalMB,
+          slotsAvailable: Math.max(0, slotsTotal - bootedCount),
+          slotsTotal,
+          reportedAt: Date.now(),
+          memoryPressure,
+        },
+      })
+    } finally {
+      if (this.resourcesInFlight === ws) this.resourcesInFlight = null
+    }
   }
 
   private cleanupDeviceState(state: DeviceState): void {
@@ -793,6 +909,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     state.rotation = null
     state.streamRotation = 0
     state.skin = null
+    state.latestFrame = null
     state.touchRange = null
   }
 
@@ -802,6 +919,20 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
    *  physical display is on, so the size it carries is not settled once per boot the way it was when
    *  this payload only ever described a phone. The relay re-caches it (`setChromeData`) and the
    *  viewer replaces its copy, so re-sending is the whole update path. */
+  /** A point the dashboard measured on the frame (`space: 'frame'`), as the screen Android draws — the space
+   *  everything below takes. **Turned by the newest frame's skin, not by the chrome's correction**, which lags a
+   *  turn by 0.6–3.6 s; a touch turned by that was a quarter off until it caught up, so the dashboard had to drop
+   *  every touch in between. With `toDevicePx`'s own turn by `rotation` the two compose to the skin alone, so on
+   *  the channel the rotation's lag cancels too. No skin known means the frame is the screen, as the chrome says. */
+  private fromFrame(state: DeviceState, x: number, y: number, space: PointSpace | undefined): { x: number; y: number } {
+    if (space !== 'frame') return { x, y }
+    const skin = state.latestFrame?.skin ?? null
+    const skinDegrees = skin === null ? null : SKIN_DEGREES[skin] ?? null
+    if (skinDegrees === null) return { x, y }
+    const turn = ((((skinDegrees - (state.rotation ?? 0)) % 360) + 360) % 360) as 0 | 90 | 180 | 270
+    return toNaturalPoint(turn, x, y)
+  }
+
   /** A normalised viewer point in device pixels, applying the display rotation when one is known.
    *
    *  Only the gRPC backend sets `state.rotation`. scrcpy captures with `capture_orientation=@0`, so
@@ -877,10 +1008,14 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
    * written before it is overwritten by whatever the incoming panel had.
    */
   async setPosture(deviceId: string, postureId: string): Promise<void> {
+    // Not behind `posturing`, which only the wire handler takes: every caller in production arrives as `input:posture`,
+    // and a caller of this entry point orders its own changes. The keyguard step made a change ~1.5 s longer.
     const { serial, before } = await this.beginPosture(deviceId, postureId)
-    // No state: `deviceStates` is keyed by session and this entry point takes a device. The
-    // capability's callers do not hold a viewer, so there is nothing to re-describe to.
-    await this.finishPosture(null, serial, before)
+    // `deviceStates` is keyed by session and this entry point takes a device, so the device's live state is looked
+    // up: `finishPosture` needs it to tell a body-drawn (gRPC) emulator, which must never get a lock, from one on
+    // scrcpy. The capability's callers hold no viewer, so nothing is re-described to them here.
+    const live = [...this.deviceStates.values()].find((s) => s.deviceId === deviceId && s.booted) ?? null
+    await this.finishPosture(live, serial, before)
   }
 
   /**
@@ -908,6 +1043,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       throw new PlatformError(`Unknown posture "${postureId}" for ${deviceId}`)
     }
     const before = (await this.adb.getDisplayMetrics(serial).catch(() => null))?.rotation ?? null
+    const lockedBefore = (await this.adb.keyguardState(serial).catch(() => null))?.showing
     await this.adb.setPosture(serial, postureId)
     const started = Date.now()
     // Measured against the clock, not by adding up the sleeps: each pass also costs a read, so
@@ -916,12 +1052,57 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       const current = await this.adb.deviceState(serial).then(parseCurrentPosture).catch(() => null)
       if (current === postureId) {
         logger.info(`posture ${postureId}: guest committed in ${Date.now() - started}ms`)
+        // Before the report goes out, because the report is what a flow's `setPosture` waits for: its next step must
+        // find the app, not the keyguard.
+        await this.dismissFoldKeyguard(serial, postures[0]!.id === postureId, lockedBefore)
         return { serial, before }
       }
       await new Promise((resolve) => setTimeout(resolve, POSTURE_COMMIT_POLL_MS))
     }
     logger.warn(`posture ${postureId}: guest did not commit within ${POSTURE_COMMIT_TIMEOUT_MS}ms`)
     return { serial, before }
+  }
+
+  /**
+   * Take down the keyguard a fold put up, and only that one.
+   *
+   * Folding asks the device to sleep, and Android 15 and later answer with a keyguard that a swipe dismisses
+   * ("Swipe up to continue") instead of sleeping: `FoldGracePeriodProvider` in `PowerManagerService`. The setting
+   * that would turn it off, `fold_lock_behavior_setting`, is read only where `config_fold_lock_behavior` is on, and
+   * the emulator images leave it off — measured, setting it changed nothing, and neither did
+   * `locksettings set-disabled` (a secure lock's switch) or `svc power stayon`. So every fold left a flow's next
+   * step facing the keyguard instead of the app, and a tester swiping it away by hand.
+   *
+   * `wm dismiss-keyguard` is what Appium's `dismissKeyguard` sends. It passes only the keyguard that needs no
+   * credential, so a **secure** one is left as it is: dismissing it would raise the PIN entry, which is not ours to
+   * open. A keyguard that was **already up** before the change is left too — a person locked that device, and a
+   * fold is not a reason to unlock it. Read back, because a write that did nothing reads the same as one that worked.
+   */
+  private async dismissFoldKeyguard(serial: string, closing: boolean, lockedBefore: boolean | undefined): Promise<void> {
+    if (lockedBefore !== false) return
+    const read = () => this.adb.keyguardState(serial).catch(() => null)
+    const sleep = () => new Promise((resolve) => setTimeout(resolve, KEYGUARD_POLL_MS))
+    const appearBy = Date.now() + (closing ? KEYGUARD_APPEAR_MS : 0)
+    let keyguard = await read()
+    while (!keyguard?.showing && Date.now() < appearBy) {
+      await sleep()
+      keyguard = await read()
+    }
+    if (!keyguard?.showing) return
+    if (keyguard.secure) {
+      logger.info('posture: the change put up a secure keyguard, which is left for the credential')
+      return
+    }
+    await this.adb.dismissKeyguard(serial).catch((e: unknown) => logger.warn(`could not dismiss the keyguard: ${(e as Error).message}`))
+    const goneBy = Date.now() + KEYGUARD_DISMISS_MS
+    while (Date.now() < goneBy) {
+      if ((await read())?.showing === false) {
+        logger.info('posture: dismissed the keyguard the change put up')
+        return
+      }
+      await sleep()
+    }
+    logger.warn(`posture: the keyguard the change put up was still showing ${KEYGUARD_DISMISS_MS}ms after dismissing it`)
   }
 
   /**
@@ -943,12 +1124,23 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
    * sees. Left deliberately rather than by omission.
    */
   private async finishPosture(state: DeviceState | null, serial: string, before: 0 | 90 | 180 | 270 | null): Promise<void> {
+    // Not on gRPC: its viewer draws the body, which a fold does not move, and Android picks the new panel's
+    // rotation from the sensor; carrying a lock across is what made apps stop following the body.
+    // **On an emulator, only a scrcpy session carries a lock** — the one backend whose viewer toggles. Asked as "is it
+    // scrcpy", not "is it gRPC": a gRPC stream that is restarting has no client for a moment, and an emulator with
+    // no session streams over gRPC when it next streams; both draw the body, and a lock there is what made apps stop
+    // following it. A real device has no body and keeps the carry.
     if (before === null) return
+    if (serial.startsWith('emulator-') && !state?.scrcpySession) return
     const after = await this.stableDisplayMetrics(serial)
     if (!after || after.rotation === before) return
+    // Asked again after the settling read: a boot can replace scrcpy with gRPC in that second, after its
+    // `prepareBody` has freed the lock this would write back.
+    if (serial.startsWith('emulator-') && !state?.scrcpySession) return
     const quarter = (before / 90) as 0 | 1 | 2 | 3
     logger.info(`posture: carrying rotation ${before} across`)
     await this.adb.setRotation(serial, quarter)
+      .then(() => { if (state) this.lockWritten(state, serial) })
       .catch((e: unknown) => logger.warn(`could not carry the rotation across: ${(e as Error).message}`))
     // **And say so, for the same reason `input:rotate` does.** A rotation changes the correction
     // the viewer applies but not the frame's dimensions — the capture is the skin, which does not
@@ -991,8 +1183,18 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
         // stored, so a rotation re-sends the right one without anything having to remember to.
         cornerRadius: state.displayWidth > 0 ? state.cornerRadiusPx / state.displayWidth : 0,
         streamRotation: state.streamRotation,
+        // Body mode is the gRPC backend: its frames arrive as the body is held. Never on scrcpy, whose frames are
+        // the natural panel and whose viewer toggles.
+        ...(state.grpcClient ? { bodyRotation: this.bodyRotationOf(state) } : {}),
       },
     })
+  }
+
+  /** The body's clockwise turn: whichever came last of a console reading (boot, a turn) and a frame's skin
+   *  inverted (REVERSE_LANDSCAPE is a quarter clockwise — measured; `reconcileScreen` writes it). Upright when
+   *  neither has answered — the body is never sent as "not known". */
+  private bodyRotationOf(state: DeviceState): 0 | 90 | 180 | 270 {
+    return state.body ?? 0
   }
 
   /**
@@ -1080,15 +1282,10 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       // — the settling read is what kept the stream waiting when it ran on every boot.
       await this.stableDisplayMetrics(serial)
     }
-    // **Only a device that folds.** The reason for standing it upright is that a posture change
-    // is unreadable from an unknown starting state — it does not apply to a phone, and
-    // `wm user-rotation lock` is persistent device state that nothing here ever frees. Writing it
-    // on every emulator would leave a plain AVD unable to auto-rotate, in this session and in
-    // every later one, including outside tapflow.
-    if (postures.length === 0 || !owns()) return
-    await this.adb.setRotation(serial, 0)
-      .catch((e: unknown) => logger.warn(`could not set the boot rotation: ${(e as Error).message}`))
-    if (owns()) state.landscape = false
+    // **No rotation lock any more.** This used to lock a foldable to 0, because a posture change was unreadable
+    // from an unknown starting state while the viewer drew Android's display. A gRPC viewer now draws the body,
+    // which folding does not move (measured), and Android rotates the display itself; the body was stood up
+    // before the stream started (`prepareBody`), and the lock is what kept apps from following it.
   }
 
   /** Re-read the display on a timer for as long as the session lives, and tell the viewer when it
@@ -1176,7 +1373,13 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     const running = (async () => {
       state.reconciling = true
       try {
-        return await this.reconcileScreen(state, serial, w, h, skin, true, owns)
+        // **The newest frame, not the asker's.** A pass started by a rotate or the watcher carries the skin last
+        // *committed*, and a trailing pass carries whatever its first joiner brought — so a frame's new skin that
+        // joined the queue second, or arrived while a rotate's pass was being asked for, was lost, and that pass
+        // committed the old skin: the viewer framed a turned body the old way (measured on a Galaxy S23, a
+        // landscape frame stretched into a portrait shell). The latest frame is always the right question.
+        const latest = state.latestFrame
+        return await this.reconcileScreen(state, serial, latest?.w ?? w, latest?.h ?? h, latest ? latest.skin : skin, true, owns)
       } finally {
         state.reconciling = false
         // Only if this is still the current one: a trailing pass may already have replaced it.
@@ -1252,7 +1455,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       : ((((skinDegrees - rotation) % 360) + 360) % 360) as 0 | 90 | 180 | 270
     const same = natural.width === state.videoWidth && natural.height === state.videoHeight
       && current.width === state.displayWidth && current.height === state.displayHeight
-      && rotation === state.rotation && streamRotation === state.streamRotation
+      && rotation === state.rotation && streamRotation === state.streamRotation && skin === state.skin
     if (same) return false
     state.videoWidth = natural.width
     state.videoHeight = natural.height
@@ -1270,6 +1473,9 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     if (radius !== null) state.cornerRadiusPx = radius
     state.streamRotation = streamRotation
     state.skin = skin
+    // The frame's skin is the body too, and newer than a console read when it lands — a turn made in the
+    // emulator's own controls reaches the agent only this way.
+    if (skinDegrees !== null) state.body = ((360 - skinDegrees) % 360) as 0 | 90 | 180 | 270
     logger.info(`screen → touch ${natural.width}×${natural.height}, shown ${current.width}×${current.height}, rot ${rotation}, correct ${state.streamRotation}`)
     return true
   }
@@ -1380,16 +1586,22 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
    */
   private async startVideoStream(
     state: DeviceState, streamWs: WebSocket,
-    owns: () => boolean = () => true, opts: { restart: boolean } = { restart: false },
+    owns: () => boolean = () => true, opts: { restart: boolean; upright?: boolean } = { restart: false },
   ): Promise<void> {
     const serial = this.adb.getSerial(state.deviceId)
     // Was a silent return, and the boot went on to answer `device:ready` for a stream that never
     // started (#611). The boot checks this before describing the device or declaring it ready; this is the backstop.
     if (!serial) throw new PlatformError(EMULATOR_GONE)
-    // Ahead of the backend split, so scrcpy stands the device up too: `normaliseOnBoot` runs on the
-    // gRPC path only. Queued with the rotations, so an undo from the viewer this boot replaced lands
-    // first and is then overridden, rather than racing the read.
-    if (!opts.restart) await this.enqueueRotation(state.deviceId, () => this.uprightOnBoot(serial))
+    // Ahead of the backend split, so it covers an emulator that ends up on scrcpy too. Queued with the
+    // rotations, so an undo from the viewer this boot replaced lands first. An emulator turns its **body**
+    // (console only — no gRPC needed): its rotation lock is freed once per AVD, and the body is stood up
+    // only for a boot that brought it up or a run — the orientation is otherwise the device's. A real
+    // device keeps #910's stand-up of a locked rotation.
+    if (!opts.restart) {
+      await this.enqueueRotation(state.deviceId, () => (serial.startsWith('emulator-')
+        ? this.prepareBody(state, serial, opts.upright === true)
+        : this.uprightOnBoot(serial)))
+    }
 
     // Emulator: capture via gRPC streamScreenshot + Mac VideoToolbox (bypasses the guest SW H.264
     // encoder). On any failure (e.g. an externally-booted emulator without `-grpc`), fall back to
@@ -1418,6 +1630,10 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       created.touchHelper = touchHelper
       state.touchHelper = touchHelper
 
+      // **An emulator on scrcpy is not in body mode**: its frames are the natural panel and its viewer toggles,
+      // starting upright — so its body is stood up, or a Fold that boots turned a quarter would show sideways.
+      if (serial.startsWith('emulator-')) await this.enqueueRotation(state.deviceId, async () => { await this.turnBodyTo(state, serial, 0) })
+      if (!owns()) throw new StreamSuperseded()
       const session = new ScrcpySession()
       created.scrcpySession = session
       const info = await session.start(serial)
@@ -1605,6 +1821,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
         // the stream can be replaced in that time.
         const mine = () => state.emulatorVideo === video
         if (!mine()) return
+        state.latestFrame = { w, h, skin }
         void this.reconcileSerial(state, serial, w, h, skin, mine)
           .then((changed) => { if (changed && state.booted) this.sendChrome(state) })
           .catch((e: unknown) => logger.warn(`screen reconcile failed: ${(e as Error).message}`))
@@ -1837,7 +2054,82 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
   // `requestId` is a parameter, never a field on `state`: `bootSeq` exists because two boots overlap,
   // and a correlator hoisted onto shared state would answer the first request with the second's id.
   // Optional because the relay's idle timer boots nothing — but every *browser* boot carries one.
-  private async handleDeviceBoot(sessionId: string, avdId: string, fullErase = false, tier?: { secureContext: boolean; external: boolean }, requestId?: string): Promise<void> {
+  /**
+   * What `flow run` asks reset before a run. `pm clear` takes the app's files, its runtime permissions and its process
+   * together, and an install after it keeps the now-empty data — so both lists get it. The keychain, privacy and
+   * location items have no Android counterpart here and are never reported.
+   */
+  private async resetForRun(state: DeviceState, request: RunResetRequest, isStale: () => boolean): Promise<RunResetReport> {
+    const deadline = Date.now() + RUN_RESET_BUDGET_MS
+    const stop = () => isStale() || Date.now() >= deadline
+    const serial = this.adb.getSerial(state.deviceId)
+    const apps = [...new Set([...request.uninstall, ...request.clear])]
+    const steps: RunResetStep[] = []
+    const ms = this.runResetCmdTimeoutMs
+    if (apps.length > 0 && serial) {
+      const clear = (id: string) => {
+        const work = this.adb.clearAppDataIfInstalled(serial, id)
+        this.trackClear(state.deviceId, work)
+        return bounded(work, ms, `pm clear ${id}`)
+      }
+      steps.push({ item: 'app-data', run: () => resetApps(apps, clear, stop) })
+    }
+    const client = state.grpcClient
+    if (client) {
+      // Through the clipboard queue: a clipboard read in flight parks a sentinel on this clipboard. Read back, because
+      // `setClipboard` resolves when the change is scheduled, not when it is applied — the write path does the same.
+      const clearClipboard = async () => {
+        await client.setClipboard('')
+        const applied = Date.now() + CLIPBOARD_WRITE_DEADLINE_MS
+        while ((await client.getClipboard().catch(() => null)) !== '') {
+          if (Date.now() >= applied) throw new PlatformError('the device clipboard did not take the clear')
+          await new Promise((r) => setTimeout(r, CLIPBOARD_POLL_MS))
+        }
+      }
+      // The bound covers the wait for the queue too. A clear that reaches the front after the step gave up does nothing:
+      // by then the run may have put something of its own on the clipboard.
+      let abandoned = false
+      const queued = () => this.clipboardQueue(state.deviceId, async () => {
+        if (abandoned || stop()) throw new PlatformError('the clipboard was busy for the whole reset')
+        await clearClipboard()
+      })
+      steps.push({ item: 'pasteboard', run: () => bounded(queued(), ms, 'clipboard clear').catch((e: unknown) => { abandoned = true; throw e }) })
+    }
+    return runResetSteps(steps, isStale, (item, e) => logger.warn(`run reset: ${item} failed: ${(e as Error).message}`), deadline)
+  }
+
+  /**
+   * `bounded` releases the wait, not the adb child: a `pm clear` that timed out, or whose boot a newer one replaced, may
+   * still land, and wipe an app a run installed after the ready. So every `pm clear` a reset starts is kept here by
+   * device until it settles, and every boot of that device waits for them before its ready (`awaitPendingClears`) —
+   * a boot that asked for no reset too.
+   */
+  private readonly pendingClears = new Map<string, Set<Promise<unknown>>>()
+
+  private trackClear(deviceId: string, work: Promise<unknown>): void {
+    let pending = this.pendingClears.get(deviceId)
+    if (!pending) { pending = new Set(); this.pendingClears.set(deviceId, pending) }
+    const settled = work.catch(() => {})
+    pending.add(settled)
+    void settled.then(() => {
+      pending.delete(settled)
+      if (pending.size === 0 && this.pendingClears.get(deviceId) === pending) this.pendingClears.delete(deviceId)
+    })
+  }
+
+  /** One more step's time at most. A clear still running past that fails the boot rather than announcing a device the
+   *  run's install could lose its data on: failing the step does not stop the clear, and nothing else orders the two. */
+  private async awaitPendingClears(deviceId: string): Promise<void> {
+    const pending = this.pendingClears.get(deviceId)
+    if (!pending || pending.size === 0) return
+    try {
+      await bounded(Promise.all(pending), this.runResetCmdTimeoutMs, 'waiting for a late pm clear')
+    } catch {
+      throw new PlatformError('a pm clear from a run reset is still running on the device, so it is not ready for an install')
+    }
+  }
+
+  private async handleDeviceBoot(sessionId: string, avdId: string, fullErase = false, tier?: { secureContext: boolean; external: boolean }, requestId?: string, runReset?: RunResetRequest): Promise<void> {
     const state = this.deviceStates.get(sessionId)
     // Split, because the two halves are not the same kind of nothing. No open control channel means the
     // answer itself has nowhere to go, so this is the one abandonment that stays silent — and the caller
@@ -1962,12 +2254,20 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
         return
       }
 
-      await this.startVideoStream(state, streamWs, () => seq === state.bootSeq)
+      // A boot that brought the emulator up, or a run (which replays from the same orientation every time), stands
+      // its body up; any other joins it where it is held.
+      await this.startVideoStream(state, streamWs, () => seq === state.bootSeq, { restart: false, upright: launched || runReset !== undefined })
+      if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
+      // After the stream, which is what opens the gRPC client the clipboard goes through; before the ready, since the
+      // run installs its app after it and the report rides on it.
+      const runResetReport = runReset ? await this.resetForRun(state, runReset, () => seq !== state.bootSeq) : undefined
+      if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
+      await this.awaitPendingClears(state.deviceId)
       if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
       this.sendChrome(state)
       void this.sendPostures(state)
       state.booted = true
-      this.sendMsg({ type: 'device:ready', sessionId, requestId, payload: { deviceId: avdId } })
+      this.sendMsg({ type: 'device:ready', sessionId, requestId, payload: { deviceId: avdId, cold: launched, ...(runResetReport ? { runReset: runResetReport } : {}) } })
       // Clear a network condition the last session left behind, then report (#607).
       //
       // **At boot rather than at teardown**, because airplane mode lives in the AVD's userdata and
@@ -2437,7 +2737,13 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
    * `channel-down` would toast "not reaching this device" and tell MCP to reconnect for nothing. Only
    * with no gesture at all and no backend either is the channel what there is to report.
    */
-  private closeGesture(state: DeviceState, kind: 'touch' | 'pinch'): GestureBackend | { via: 'none'; outcome: InputOutcome } {
+  private closeGesture(
+    state: DeviceState,
+    kind: 'touch' | 'pinch',
+    // How a pointer left down on a replaced channel is let go: an up for an end, a cancel for a cancel (#1115) —
+    // an up there would complete the gesture the cancel exists to stop.
+    release: (pc: PointerControl) => void | Promise<void> = (pc) => (kind === 'touch' ? pc.touchUp(0, state.lastTouchPx.x, state.lastTouchPx.y) : pc.pinchEnd()),
+  ): GestureBackend | { via: 'none'; outcome: InputOutcome } {
     // An end of the other kind closes nothing: a stray touch end must not take an open pinch's record
     // with it, or the pinch's own end would find nothing and leave its second pointer down.
     if (state.gesture && state.gesture.kind !== kind) return { via: 'none', outcome: 'no-gesture' }
@@ -2449,10 +2755,11 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     // pointer is down is the emulator's state, and it outlives the client a restart replaced — left
     // alone, the next tap's press arrives on a pointer already down and reads as a drag from here.
     // Best effort, on whatever channel serves now; on scrcpy an unmatched release is harmless. With no
-    // channel up yet there is nothing to send it on.
+    // channel up yet there is nothing to send it on. It goes on the new client's queue, which cannot order it
+    // after a press still in flight on the replaced one — a restart in mid-tap is the window.
     const pc = this.pointerControl(state)
     if (opened?.via === 'channel' && pc) {
-      this.fire(kind === 'touch' ? pc.touchUp(0, state.lastTouchPx.x, state.lastTouchPx.y) : pc.pinchEnd())
+      this.fire(release(pc))
     }
     if (!opened && !pc && !state.touchHelper) return { via: 'none', outcome: 'channel-down' }
     return { via: 'none', outcome: 'no-gesture' }
@@ -2499,6 +2806,64 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
    * auto-rotating AVD would take auto-rotate away from it outside tapflow too (see `normaliseOnBoot`).
    * Replacing one lock with another takes nothing away. An unreadable lock is left alone.
    */
+  /**
+   * An emulator's boot: free the rotation lock the first time tapflow sees the AVD (earlier versions wrote one;
+   * a person's later lock is theirs — `RotationLockMemory`), stand the body up when `upright`, and read where it
+   * is held so the first chrome can say so. Best-effort: a failed step leaves the device as it was.
+   */
+  private async prepareBody(state: DeviceState, serial: string, upright: boolean): Promise<void> {
+    const avd = state.deviceId.replace(/^avd:/, '')
+    if (!this.rotationLock.freed(avd)) {
+      const freed = await this.adb.freeRotation(serial).then(() => true, (e: unknown) => {
+        logger.warn(`could not free the rotation lock on ${avd}: ${(e as Error).message}`)
+        return false
+      })
+      // Apart from the free: a marker that cannot be written is not a lock that stayed, and saying so would send
+      // someone after the wrong problem. The cost is freeing it again next time, a person's later lock with it.
+      if (freed) {
+        logger.info(`rotation: freed the rotation lock on ${avd} (once per AVD)`)
+        try { this.rotationLock.markFreed(avd) } catch (e) {
+          logger.warn(`freed the rotation lock on ${avd}, but could not remember it beside the AVD: ${(e as Error).message}`)
+        }
+      }
+    }
+    if (upright) await this.turnBodyTo(state, serial, 0)
+    else state.body = await this.adb.readBodyRotation(serial).catch(() => null)
+  }
+
+  /**
+   * Turn an emulator's body to `want`, a quarter clockwise at a time (`emu rotate` is relative), **from a fresh
+   * reading** and confirming each step — a remembered start is what #910 was, and a lost step is put right by
+   * the next turn's read. Returns where the body ended up, also kept in `state.body`.
+   */
+  private async turnBodyTo(state: DeviceState, serial: string, want: 0 | 90 | 180 | 270): Promise<0 | 90 | 180 | 270 | null> {
+    let held = await this.adb.readBodyRotation(serial).catch(() => null)
+    if (held === null) { logger.warn(`rotate ${serial}: could not read where the body is, not turning`); return null }
+    for (let steps = ((want - held + 360) % 360) / 90; steps > 0; steps--) {
+      const next = ((held + 90) % 360) as 0 | 90 | 180 | 270
+      await this.adb.rotateBodyClockwise(serial)
+      const deadline = Date.now() + BODY_TURN_SETTLE_MS
+      let read: 0 | 90 | 180 | 270 | null = held
+      while (read !== next && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, BODY_TURN_POLL_MS))
+        read = await this.adb.readBodyRotation(serial).catch(() => null)
+      }
+      if (read !== next) { logger.warn(`rotate ${serial}: asked for ${next}, body reads ${read ?? 'unreadable'}`); held = read ?? held; break }
+      held = next
+    }
+    state.body = held
+    return held
+  }
+
+  /** tapflow just wrote a rotation lock. On an emulator that makes the lock tapflow's again, so the AVD is
+   *  forgotten and the next gRPC session frees it (`RotationLockMemory`). A real device has no AVD to remember. */
+  private lockWritten(state: DeviceState, serial: string): void {
+    if (!serial.startsWith('emulator-')) return
+    try { this.rotationLock.forget(state.deviceId.replace(/^avd:/, '')) } catch (e) {
+      logger.warn(`could not forget freeing ${state.deviceId}'s rotation lock: ${(e as Error).message}`)
+    }
+  }
+
   private async uprightOnBoot(serial: string): Promise<void> {
     const lock = await this.adb.getUserRotation(serial)
     if (lock.mode !== 'lock' || lock.rotation === 0) return
@@ -2509,8 +2874,8 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
   private handleRelayMessage(msg: { type: string; sessionId: string; requestId?: string; payload?: unknown }): void {
     switch (msg.type) {
       case 'device:boot': {
-        const { deviceId, resetMode, secureContext, external } = msg.payload as { deviceId: string; resetMode?: 'app-only' | 'full-erase'; secureContext?: boolean; external?: boolean }
-        this.handleDeviceBoot(msg.sessionId, deviceId, resetMode === 'full-erase', { secureContext: !!secureContext, external: !!external }, msg.requestId)
+        const { deviceId, resetMode, secureContext, external, runReset } = msg.payload as { deviceId: string; resetMode?: 'app-only' | 'full-erase'; secureContext?: boolean; external?: boolean; runReset?: RunResetRequest }
+        this.handleDeviceBoot(msg.sessionId, deviceId, resetMode === 'full-erase', { secureContext: !!secureContext, external: !!external }, msg.requestId, runReset)
           .catch((e) => logger.error('handleDeviceBoot failed:', e))
         break
       }
@@ -2552,6 +2917,9 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
           break
         }
         const doInstall = async () => {
+          // Not past a run reset's `pm clear` still running: it would land on the app installed here. A client that
+          // joined without booting (MCP's `connect_device`) reaches this without the boot's own wait.
+          await this.awaitPendingClears(state.deviceId)
           // The relay's own path only opens where the relay's disk is. A ticket means it can hand
           // us the bytes instead; without one, this is a relay that predates downloading and the
           // old behaviour is all there is.
@@ -2586,7 +2954,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
         break
       }
       case 'app:launch': {
-        const { bundleId } = msg.payload as { bundleId: string }
+        const { bundleId, arguments: args, env, defaultsOnly } = msg.payload as AppLaunchToAgent['payload']
         const sessionId = msg.sessionId
         const { requestId } = msg
         if (typeof requestId !== 'string' || requestId === '') {
@@ -2601,8 +2969,19 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
           respond({ type: 'app:launch-error', message: 'No booted device' })
           break
         }
-        this.adb.launchApp(serial, bundleId)
-          .then(() => respond({ type: 'app:launch-done' }))
+        // The relay checks with the same function; this is the last door before an `adb shell` line, and a relay of
+        // another version may check less. See the iOS handler.
+        const problem = launchOptionsProblem({ arguments: args, env })
+        if (problem) {
+          respond({ type: 'app:launch-error', message: problem })
+          break
+        }
+        const options = compactLaunchOptions({ arguments: args, env })
+        // Same reason as `app:install`: a launched app writes data a late `pm clear` would take.
+        this.awaitPendingClears(state!.deviceId)
+          .then(() => this.adb.launchApp(serial, bundleId, options, defaultsOnly === true))
+          // What was delivered, which for the relay's defaults can be less than what was sent, down to nothing.
+          .then((applied) => respond(options ? { type: 'app:launch-done', applied: appliedKeys(applied ?? {}) } : { type: 'app:launch-done' }))
           .catch((e: unknown) => {
             const message = e instanceof Error ? e.message : String(e)
             // The toast gets the reason alone; the full adb output (the cause) stays in this log.
@@ -2614,7 +2993,8 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       case 'input:touch:start': {
         const state = this.deviceStates.get(msg.sessionId)
         if (!state) break
-        const { x, y } = msg.payload as { x: number; y: number }
+        const p = msg.payload as InputTouchStart['payload']
+        const { x, y } = this.fromFrame(state, p.x, p.y, p.space)
         const g = this.openGesture(state, 'touch')
         if (g?.via === 'helper') {
           g.owner.touchStart(x, y)
@@ -2628,7 +3008,8 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       case 'input:touch:move': {
         const state = this.deviceStates.get(msg.sessionId)
         if (!state) break
-        const { x, y } = msg.payload as { x: number; y: number }
+        const p = msg.payload as InputTouchStart['payload']
+        const { x, y } = this.fromFrame(state, p.x, p.y, p.space)
         // A move with no gesture behind it — or one whose backend has since been replaced — is not the
         // gesture the tester made. Dropped, as iOS drops it.
         const g = this.gestureOwner(state, 'touch')
@@ -2658,10 +3039,27 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
         ))().catch((e) => logger.error('input:touch:end ack failed:', e))
         break
       }
+      // A client leaving mid-gesture (#1115). Closed through `closeGesture` like an end — the record goes now, before
+      // anything awaits, so the end the client sends next finds nothing to complete — but cancelled rather than
+      // completed. No ack: the client is leaving, and that end is answered.
+      case 'input:touch:cancel': {
+        const state = this.deviceStates.get(msg.sessionId)
+        if (!state) break
+        const { x, y } = state.lastTouchPx
+        const closed = this.closeGesture(state, 'touch', (pc) => pc.touchCancel(0, x, y))
+        if (closed.via === 'helper') closed.owner.touchCancel()
+        else if (closed.via === 'channel') {
+          const owner = closed.owner
+          void this.dispatchTo(owner, () => owner.touchCancel(0, x, y))
+        }
+        break
+      }
       case 'input:pinch:start': {
         const state = this.deviceStates.get(msg.sessionId)
         if (!state) break
-        const { f0, f1 } = msg.payload as { f0: { x: number; y: number }; f1: { x: number; y: number } }
+        const p = msg.payload as InputPinchStart['payload']
+        const f0 = this.fromFrame(state, p.f0.x, p.f0.y, p.space)
+        const f1 = this.fromFrame(state, p.f1.x, p.f1.y, p.space)
         const g = this.openGesture(state, 'pinch')
         if (g?.via === 'helper') {
           g.owner.pinchStart(f0.x, f0.y, f1.x, f1.y)
@@ -2675,7 +3073,9 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       case 'input:pinch:move': {
         const state = this.deviceStates.get(msg.sessionId)
         if (!state) break
-        const { f0, f1 } = msg.payload as { f0: { x: number; y: number }; f1: { x: number; y: number } }
+        const p = msg.payload as InputPinchStart['payload']
+        const f0 = this.fromFrame(state, p.f0.x, p.f0.y, p.space)
+        const f1 = this.fromFrame(state, p.f1.x, p.f1.y, p.space)
         const g = this.gestureOwner(state, 'pinch')
         if (g?.via === 'helper') {
           g.owner.pinchMove(f0.x, f0.y, f1.x, f1.y)
@@ -2716,18 +3116,42 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
         // only once the device took it: a step queued behind another toggles from what that one
         // applied, and a failed one leaves the memory where the device still is.
         const sessionId = msg.sessionId
-        const target = (msg.payload as { orientation?: 'portrait' | 'landscape' } | undefined)?.orientation
+        const payload = msg.payload as { orientation?: 'portrait' | 'landscape'; direction?: 'clockwise' | 'counterclockwise' } | undefined
+        const target = payload?.orientation
         void this.enqueueRotation(state.deviceId, async () => {
           const live = this.deviceStates.get(sessionId) ?? state
-          const next = target ? target === 'landscape' : !live.landscape
-          await this.adb.setRotation(serial, next ? 3 : 0)
-          live.landscape = next
-          // **Report it, rather than leaving it to the watcher's next tick.** A rotation changes
-          // the correction the viewer applies but *not* the frame's dimensions — the capture is
-          // the skin, which does not move — so the viewer cannot tell from the stream that
-          // anything happened, and an idle screen sends no new frame to reveal it either. Until
-          // this lands the viewer is holding the picture back; up to two seconds of that reads as
-          // the rotate button doing nothing.
+          // **Body mode (gRPC): turn the emulator's body**, a quarter at a time from where it is read to be held —
+          // a `direction`, or an older viewer's target, met by either landscape since that viewer stands the picture
+          // up by `streamRotation` whichever it is. No lock: the app follows the body if it supports the turn.
+          //
+          // **A `direction` is a body turn even with no gRPC client** — the gap while a stream restarts, or a step
+          // that ran after its session was cleaned up. Only a viewer drawing the body sends one, and the toggle below
+          // would answer it with `wm user-rotation lock`, the state this model exists to remove. The console needs
+          // no gRPC. A device with no body has nothing to turn.
+          const bodyTurn = !!live.grpcClient || (payload?.direction !== undefined && serial.startsWith('emulator-'))
+          if (!bodyTurn && payload?.direction !== undefined) {
+            logger.warn(`rotate ${serial}: a ${payload.direction} turn for a device with no body to turn, ignoring`)
+            return
+          }
+          if (bodyTurn) {
+            const held = await this.adb.readBodyRotation(serial).catch(() => null) ?? live.body
+            if (held === null) { logger.warn(`rotate ${serial}: could not read where the body is, not turning`); return }
+            const landscape = held === 90 || held === 270
+            const want = payload?.direction === 'clockwise' ? (held + 90) % 360
+              : payload?.direction === 'counterclockwise' ? (held + 270) % 360
+              : target === 'portrait' ? (held === 0 ? null : 0)
+              : target === 'landscape' ? (landscape ? null : 90)
+              : (landscape ? 0 : 90)
+            if (want !== null) await this.turnBodyTo(live, serial, want as 0 | 90 | 180 | 270)
+          } else {
+            const next = target ? target === 'landscape' : !live.landscape
+            await this.adb.setRotation(serial, next ? 3 : 0)
+            live.landscape = next
+            this.lockWritten(live, serial)
+          }
+          // **Report it, rather than leaving it to the watcher's next tick.** The viewer releases its turn
+          // when a chrome says the body got there (`bodyRotation`), and the display's rotation follows the
+          // body a few hundred milliseconds later; this pass reports both without waiting for the watcher.
           // **gRPC only, and the guard is the point.** scrcpy captures with
           // `capture_orientation=@0`, so its frame never changes shape and the viewer's CSS
           // quarter is the only thing that rotates it. Reconciling here would report the
@@ -2835,7 +3259,9 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
           respond({ type: 'open-url:error', message: 'No booted device' })
           break
         }
-        this.adb.openUrl(serial, url)
+        // Same reason as `app:install`: the URL can start the app.
+        this.awaitPendingClears(state!.deviceId)
+          .then(() => this.adb.openUrl(serial, url))
           .then(() => respond({ type: 'open-url:done' }))
           .catch((e: unknown) => {
             const message = e instanceof Error ? e.message : String(e)
@@ -3355,8 +3781,10 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     })
   }
 
-  async launchApp(packageName: string): Promise<void> {
-    await this.adb.launchApp(this.soleLive().serial, packageName)
+  async launchApp(packageName: string, options?: LaunchOptions): Promise<void> {
+    const problem = launchOptionsProblem(options ?? {})
+    if (problem) throw new ValidationError(problem)
+    await this.adb.launchApp(this.soleLive().serial, packageName, compactLaunchOptions(options))
   }
 
   async screenshot(): Promise<Buffer> {

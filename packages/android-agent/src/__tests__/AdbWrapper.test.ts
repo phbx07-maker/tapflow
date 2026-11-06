@@ -36,6 +36,49 @@ function mockRunner(responses: {
 }
 
 describe('AdbWrapper', () => {
+  // #1085. The periodic re-read must not move the serial map a boot is relying on.
+  describe('peekDevices', () => {
+    it('lists what listDevices lists without touching the serial map', async () => {
+      const runner = mockRunner({
+        avds: ['Pixel_8_API_34', 'Pixel_9'],
+        devices: 'List of devices attached\nemulator-5554\tdevice\n',
+        avdName: 'Pixel_8_API_34',
+        osVersion: '14',
+      })
+      const wrapper = new AdbWrapper(runner)
+      // A boot that set its serial before adb lists the emulator.
+      wrapper.setSerial('avd:Pixel_9', 'emulator-5556')
+      const peeked = await wrapper.peekDevices()
+      expect(peeked).toEqual([
+        { id: 'avd:Pixel_8_API_34', name: 'Pixel_8_API_34', platform: 'android', status: 'booted', osVersion: 'Android 14' },
+        { id: 'avd:Pixel_9', name: 'Pixel_9', platform: 'android', status: 'shutdown', osVersion: undefined },
+      ])
+      expect(wrapper.getSerial('avd:Pixel_9')).toBe('emulator-5556')
+      expect(wrapper.getSerial('avd:Pixel_8_API_34')).toBeUndefined()
+      // The syncing one, for contrast: it drops the serial adb does not list and adds the one it does.
+      expect(await wrapper.listDevices()).toEqual(peeked)
+      expect(wrapper.getSerial('avd:Pixel_9')).toBeUndefined()
+      expect(wrapper.getSerial('avd:Pixel_8_API_34')).toBe('emulator-5554')
+    })
+  })
+
+  // A re-read runs one at a time, so a call stuck on a wedged emulator must be killed, not waited on.
+  it('bounds every adb call of a re-read', async () => {
+    const runner = mockRunner({
+      avds: ['Pixel_8_API_34'],
+      devices: 'List of devices attached\nemulator-5554\tdevice\n',
+      avdName: 'Pixel_8_API_34',
+    })
+    const bounded = vi.fn((_ms: number, ...args: string[]) => runner.exec(...args))
+    const wrapper = new AdbWrapper({ ...runner, execBounded: bounded })
+    const exec = runner.exec as ReturnType<typeof vi.fn>
+    exec.mockClear()
+    expect((await wrapper.peekDevices())[0]).toMatchObject({ status: 'booted', osVersion: 'Android 14' })
+    expect(bounded.mock.calls.map((c) => [c[0], c[1]])).toEqual([[10_000, 'devices'], [10_000, '-s'], [10_000, '-s']])
+    // Every call went through the bounded one; `exec` ran only beneath the test double.
+    expect(exec).toHaveBeenCalledTimes(3)
+  })
+
   describe('listDevices', () => {
     it('returns empty array when no AVDs exist', async () => {
       const wrapper = new AdbWrapper(mockRunner({ avds: [] }))
@@ -228,14 +271,65 @@ describe('AdbWrapper', () => {
   })
 
   describe('launchApp', () => {
-    it('calls adb shell monkey with LAUNCHER intent', async () => {
-      const runner = mockRunner()
-      const wrapper = new AdbWrapper(runner)
-      await wrapper.launchApp('emulator-5554', 'com.example.app')
-      expect(runner.exec).toHaveBeenCalledWith(
+    const PKG = 'com.example.app'
+    const START_FIELDS = ['-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-f', '0x10200000']
+    // Answers each adb call by what it runs, so a test names the device's replies rather than their order.
+    const launcher = (replies: { resolve?: string | Error; start?: string | Error; monkey?: string | Error }): AdbRunner => ({
+      exec: vi.fn(async (...args: string[]) => {
+        const reply = args.includes('resolve-activity') ? replies.resolve
+          : args.includes('am') ? replies.start
+            : args.includes('monkey') ? replies.monkey : ''
+        if (reply instanceof Error) throw reply
+        return reply ?? ''
+      }),
+      execBinary: vi.fn(),
+      listAvds: vi.fn(async () => []),
+    })
+    const ran = (runner: AdbRunner, what: string) => vi.mocked(runner.exec).mock.calls.filter((c) => c.includes(what))
+    const RESOLVED = 'priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\ncom.example.app/.MainActivity\n'
+    const STARTED = 'Starting: Intent { act=android.intent.action.MAIN cat=[android.intent.category.LAUNCHER] flg=0x10200000 cmp=com.example.app/.MainActivity }\nStatus: ok\nLaunchState: COLD\nActivity: com.example.app/.MainActivity\nTotalTime: 485\nWaitTime: 495\nComplete\n'
+
+    it('starts the resolved launcher activity and waits for its first frame, as the launcher would', async () => {
+      const runner = launcher({ resolve: RESOLVED, start: STARTED })
+      await new AdbWrapper(runner).launchApp('emulator-5554', PKG)
+      expect(ran(runner, 'am')).toEqual([[
+        '-s', 'emulator-5554', 'shell', 'timeout', '10', 'am', 'start', '-W', ...START_FIELDS, '-n', 'com.example.app/.MainActivity', '2>&1',
+      ]])
+      expect(ran(runner, 'resolve-activity')[0]!.slice(0, 5)).toEqual(['-s', 'emulator-5554', 'shell', 'timeout', '3'])
+      expect(ran(runner, 'monkey')).toHaveLength(0)
+    })
+
+    it.each([
+      ['the app was already running', 'Warning: Activity not started, its current task has been brought to the front\n'],
+      ['the app was slow to draw', 'Starting: Intent { cmp=com.example.app/.MainActivity }\nStatus: timeout\nComplete\n'],
+    ])('counts it launched when %s, and does not launch it a second time', async (_, start) => {
+      const runner = launcher({ resolve: RESOLVED, start })
+      await new AdbWrapper(runner).launchApp('emulator-5554', PKG)
+      expect(ran(runner, 'monkey')).toHaveLength(0)
+    })
+
+    it('counts it launched when the device-side timeout ends the wait after the intent went out', async () => {
+      const expired = Object.assign(new Error('Command failed: adb … exit 124'), { stdout: 'Starting: Intent { cmp=com.example.app/.MainActivity }\n' })
+      const runner = launcher({ resolve: RESOLVED, start: expired })
+      await new AdbWrapper(runner).launchApp('emulator-5554', PKG)
+      expect(ran(runner, 'monkey')).toHaveLength(0)
+    })
+
+    it.each([
+      ['am start reports an error', { resolve: RESOLVED, start: 'Starting: Intent { cmp=com.example.app/.MainActivity }\nError type 3\nError: Activity class {com.example.app/.MainActivity} does not exist.\n' }],
+      ['am start fails before starting anything', { resolve: RESOLVED, start: new Error('adb: device offline') }],
+      ['two launcher activities resolve to the system chooser', { resolve: 'priority=0\nandroid/com.android.internal.app.ResolverActivity\n' }],
+      ['no launcher activity resolves', { resolve: 'No activity found\n' }],
+      ['the image has no cmd package', { resolve: new Error('cmd: Can\'t find service: package') }],
+      ['the class name would be expanded by the device shell', { resolve: 'com.example.app/.Main$Inner\n' }],
+      ['another package answers', { resolve: 'com.example.app.evil/.MainActivity\n' }],
+    ])('falls back to monkey when %s', async (_, replies) => {
+      const runner = launcher(replies)
+      await new AdbWrapper(runner).launchApp('emulator-5554', PKG)
+      expect(ran(runner, 'monkey')).toEqual([[
         '-s', 'emulator-5554', 'shell', 'monkey', '--pct-syskeys', '0',
-        '-p', 'com.example.app', '-c', 'android.intent.category.LAUNCHER', '1',
-      )
+        '-p', PKG, '-c', 'android.intent.category.LAUNCHER', '1',
+      ]])
     })
 
     // monkey gives 2% of its events to system keys by default, and on a device with no physical
@@ -243,13 +337,103 @@ describe('AdbWrapper', () => {
     // launch included. Asserted apart from the full argument list so a rewrite that drops it, or
     // moves it after the count where monkey no longer reads options, fails here.
     it('sets the system-key share to zero so monkey runs on a device with no physical keys', async () => {
-      const runner = mockRunner()
-      await new AdbWrapper(runner).launchApp('emulator-5554', 'com.example.app')
-      const args = vi.mocked(runner.exec).mock.calls[0]
+      const runner = launcher({ resolve: 'No activity found\n' })
+      await new AdbWrapper(runner).launchApp('emulator-5554', PKG)
+      const args = ran(runner, 'monkey')[0]!
       const i = args.indexOf('--pct-syskeys')
       expect(i).toBeGreaterThan(args.indexOf('monkey'))
       expect(i).toBeLessThan(args.indexOf('-p'))
       expect(args[i + 1]).toBe('0')
+    })
+
+    // #1047. A launch carrying arguments restarts the app in the same command and never falls back to monkey, which
+    // cannot carry extras; both warnings the plain launch counts as launched mean the extras were not delivered.
+    describe('with launch arguments', () => {
+      const ARGS = { FIRDebugEnabled: true, port: 8080, big: 3_000_000_000, host: "a'b; echo x", langs: ['en', 'ko'] }
+
+      it('stops and starts the launcher activity with typed, shell-quoted extras', async () => {
+        const runner = launcher({ resolve: RESOLVED, start: STARTED })
+        await new AdbWrapper(runner).launchApp('emulator-5554', PKG, { arguments: ARGS })
+        expect(ran(runner, 'am')).toEqual([[
+          '-s', 'emulator-5554', 'shell', 'timeout', '10', 'am', 'start', '-S', '-W', ...START_FIELDS, '-n', 'com.example.app/.MainActivity',
+          '--ez', "'FIRDebugEnabled'", 'true', '--ei', "'port'", '8080', '--el', "'big'", '3000000000',
+          '--es', "'host'", "'a'\\''b; echo x'", '--esa', "'langs'", "'en,ko'", '2>&1',
+        ]])
+        expect(ran(runner, 'monkey')).toHaveLength(0)
+      })
+
+      it.each([
+        ['the app was already running', 'Warning: Activity not started, its current task has been brought to the front\n'],
+        ['the intent went to a running instance', 'Warning: Activity not started, intent has been delivered to currently running top-most instance.\n'],
+        ['am start reports an error', 'Starting: Intent { cmp=com.example.app/.MainActivity }\nError: Activity class {com.example.app/.MainActivity} does not exist.\n'],
+        ['am cannot parse an extra', '\nException occurred while executing \'start\':\njava.lang.NumberFormatException: For input string: "x"\n'],
+      ])('fails when %s', async (_, start) => {
+        const runner = launcher({ resolve: RESOLVED, start })
+        await expect(new AdbWrapper(runner).launchApp('emulator-5554', PKG, { arguments: ARGS })).rejects.toThrow(/Activity not started|Error|Exception/)
+        expect(ran(runner, 'monkey')).toHaveLength(0)
+      })
+
+      // The cause is what the agent logs. Node's exec error carries the whole argv in its message and `cmd`, and an
+      // argument value can be a token.
+      it('keeps argument values out of the cause when adb fails before the intent went out', async () => {
+        const failed = Object.assign(new Error("Command failed: adb -s emulator-5554 shell … --es 'token' 'sekrit'"), { cmd: "adb … 'sekrit'", stderr: 'error: closed\n', stdout: '' })
+        const runner = launcher({ resolve: RESOLVED, start: failed })
+        const e = await new AdbWrapper(runner).launchApp('emulator-5554', PKG, { arguments: { token: 'sekrit' } }).catch((x: unknown) => x) as Error
+        expect(e.message).toBe('adb did not finish the launch')
+        expect(String((e.cause as Error).message)).toBe('error: closed')
+        expect(JSON.stringify({ m: e.message, c: (e.cause as Error).message, k: (e.cause as { cmd?: string }).cmd })).not.toContain('sekrit')
+      })
+
+      it('fails instead of falling back to monkey when no single launcher activity resolves', async () => {
+        const runner = launcher({ resolve: 'No activity found\n' })
+        await expect(new AdbWrapper(runner).launchApp('emulator-5554', PKG, { arguments: ARGS })).rejects.toThrow(/launcher activity/)
+        expect(ran(runner, 'monkey')).toHaveLength(0)
+      })
+
+      it('refuses env before running anything', async () => {
+        const runner = launcher({ resolve: RESOLVED, start: STARTED })
+        await expect(new AdbWrapper(runner).launchApp('emulator-5554', PKG, { env: { API_HOST: 'x' } })).rejects.toThrow(/env is iOS-only/)
+        expect(runner.exec).not.toHaveBeenCalled()
+      })
+
+      // The relay's per-app defaults with no caller options (#1047, PR 2): a default written for automation must not
+      // break the plain Launch on an app it does not fit, so what cannot be delivered is left out instead.
+      describe('defaults only', () => {
+        it('delivers them like a caller\'s, resolving the launcher activity once', async () => {
+          const runner = launcher({ resolve: RESOLVED, start: STARTED })
+          const applied = await new AdbWrapper(runner).launchApp('emulator-5554', PKG, { arguments: { flag: true } }, true)
+          expect(applied).toEqual({ arguments: { flag: true } })
+          expect(ran(runner, 'am')[0]).toContain('-S')
+          expect(ran(runner, 'resolve-activity')).toHaveLength(1)
+        })
+
+        it('launches without them through monkey when no single launcher activity resolves', async () => {
+          const runner = launcher({ resolve: 'android/com.android.internal.app.ResolverActivity\n' })
+          const applied = await new AdbWrapper(runner).launchApp('emulator-5554', PKG, { arguments: { flag: true } }, true)
+          expect(applied).toBeUndefined()
+          expect(ran(runner, 'monkey')).toHaveLength(1)
+          expect(ran(runner, 'resolve-activity')).toHaveLength(1)
+        })
+
+        it('leaves env out instead of refusing, and launches plainly when nothing else is left', async () => {
+          const runner = launcher({ resolve: RESOLVED, start: STARTED })
+          const applied = await new AdbWrapper(runner).launchApp('emulator-5554', PKG, { env: { A: '1' } }, true)
+          expect(applied).toBeUndefined()
+          expect(ran(runner, 'am')[0]).not.toContain('-S')
+          expect(ran(runner, 'resolve-activity')).toHaveLength(1)
+        })
+
+        it('still fails when the app itself does not start', async () => {
+          const runner = launcher({ resolve: RESOLVED, start: 'Starting: Intent { cmp=com.example.app/.MainActivity }\nError: Activity class {com.example.app/.MainActivity} does not exist.\n' })
+          await expect(new AdbWrapper(runner).launchApp('emulator-5554', PKG, { arguments: { flag: true } }, true)).rejects.toThrow(/Error/)
+        })
+      })
+
+      it('treats empty option maps as a plain launch', async () => {
+        const runner = launcher({ resolve: RESOLVED, start: STARTED })
+        await new AdbWrapper(runner).launchApp('emulator-5554', PKG, { arguments: {}, env: {} })
+        expect(ran(runner, 'am')[0]).not.toContain('-S')
+      })
     })
   })
 
@@ -334,6 +518,43 @@ describe('AdbWrapper', () => {
         '-s', 'emulator-5554', 'shell', 'am', 'start',
         '-a', 'android.intent.action.VIEW', '-d', 'myapp://home',
       )
+    })
+  })
+
+  // The console's accelerometer, as `emu sensor get acceleration` printed it on Pixel_9_API_36 for each
+  // `emu rotate` (measured): gravity +9.81 on the axis pointing up. Mutations: swap the landscapes; read an
+  // axis below the threshold as a turn.
+  describe('readBodyRotation', () => {
+    const at = async (out: string) => {
+      const runner = mockRunner()
+      vi.mocked(runner.exec).mockResolvedValue(out)
+      return new AdbWrapper(runner).readBodyRotation('emulator-5554')
+    }
+    it('reads the four quarters the emulator turns through', async () => {
+      expect(await at('acceleration = 0:9.77631:0.812349\r\nOK')).toBe(0)
+      expect(await at('acceleration = -9.81:-1.90735e-06:0')).toBe(90)
+      expect(await at('acceleration = -8.57617e-07:-9.81:0')).toBe(180)
+      expect(await at('acceleration = 9.81:-1.90735e-06:0')).toBe(270)
+    })
+    it('gives no answer lying flat, or for output it cannot read', async () => {
+      expect(await at('acceleration = 0:0:9.81')).toBeNull()
+      expect(await at('KO: unknown command')).toBeNull()
+    })
+  })
+
+  describe('rotateBodyClockwise / freeRotation', () => {
+    it('turns the body through the console and refuses a KO', async () => {
+      const runner = mockRunner()
+      const wrapper = new AdbWrapper(runner)
+      await wrapper.rotateBodyClockwise('emulator-5554')
+      expect(runner.exec).toHaveBeenCalledWith('-s', 'emulator-5554', 'emu', 'rotate')
+      vi.mocked(runner.exec).mockResolvedValueOnce('KO: not an emulator')
+      await expect(wrapper.rotateBodyClockwise('emulator-5554')).rejects.toThrow('emu rotate refused')
+    })
+    it('frees the rotation lock', async () => {
+      const runner = mockRunner()
+      await new AdbWrapper(runner).freeRotation('emulator-5554')
+      expect(runner.exec).toHaveBeenCalledWith('-s', 'emulator-5554', 'shell', 'wm', 'user-rotation', 'free')
     })
   })
 
@@ -583,34 +804,151 @@ describe('AdbWrapper', () => {
 
   describe('dumpUiHierarchy', () => {
     const XML = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n<hierarchy rotation="0"><node bounds="[0,0][1080,2400]" /></hierarchy>`
+    // Answers each adb call by what it runs: the push, the tree dump jar, or uiautomator dump.
+    const dumper = (replies: { push?: string | Error; tree?: string | Error; stock?: string }): AdbRunner => ({
+      exec: vi.fn(async (...args: string[]) => {
+        const reply = args.includes('push') ? replies.push ?? ''
+          : args.includes('app_process') ? replies.tree ?? ''
+            : args.includes('uiautomator') ? replies.stock ?? '' : ''
+        if (reply instanceof Error) throw reply
+        return reply
+      }),
+      execBinary: vi.fn(),
+      listAvds: vi.fn(async () => []),
+    })
+    const ran = (runner: AdbRunner, what: string) => vi.mocked(runner.exec).mock.calls.filter((c) => c.includes(what))
+    const UNSUPPORTED = 'TAPFLOW_UIDUMP_UNSUPPORTED java.lang.ClassNotFoundException: com.android.uiautomator.core.UiAutomationShellWrapper\n'
 
-    it('runs uiautomator dump under the device-side timeout command', async () => {
-      const runner = mockRunner({ uiDump: XML })
+    it('reads the tree with the dump jar, pushed once and named by its content', async () => {
+      const runner = dumper({ tree: XML })
+      const wrapper = new AdbWrapper(runner)
+      expect(await wrapper.dumpUiHierarchy('emulator-5554')).toBe(XML)
+      await wrapper.dumpUiHierarchy('emulator-5554')
+      const pushes = ran(runner, 'push')
+      expect(pushes).toHaveLength(1)
+      const devicePath = pushes[0]!.at(-1)!
+      expect(devicePath).toMatch(/^\/data\/local\/tmp\/tapflow-uidump-[0-9a-f]{12}\.jar$/)
+      expect(ran(runner, 'app_process')[0]).toEqual([
+        '-s', 'emulator-5554', 'exec-out', `CLASSPATH=${devicePath}:/system/framework/uiautomator.jar`,
+        'timeout', '4', 'app_process', '/system/bin', 'dev.tapflow.uidump.TreeDump', '/dev/tty', '1000',
+      ])
+      expect(ran(runner, 'uiautomator')).toHaveLength(0)
+    })
+
+    it('pushes the jar to each device', async () => {
+      const runner = dumper({ tree: XML })
       const wrapper = new AdbWrapper(runner)
       await wrapper.dumpUiHierarchy('emulator-5554')
-      expect(runner.exec).toHaveBeenCalledWith(
+      await wrapper.dumpUiHierarchy('emulator-5556')
+      expect(ran(runner, 'push').map((c) => c[1])).toEqual(['emulator-5554', 'emulator-5556'])
+    })
+
+    it('keeps the XML of a dump that ended with a non-zero status', async () => {
+      const runner = dumper({ tree: Object.assign(new Error('exit 124'), { stdout: XML }) })
+      expect(await new AdbWrapper(runner).dumpUiHierarchy('emulator-5554')).toBe(XML)
+    })
+
+    it('uses uiautomator dump from then on for a device whose image lacks the classes', async () => {
+      const runner = dumper({ tree: UNSUPPORTED, stock: XML })
+      const wrapper = new AdbWrapper(runner)
+      expect(await wrapper.dumpUiHierarchy('emulator-5554')).toBe(XML)
+      expect(await wrapper.dumpUiHierarchy('emulator-5554')).toBe(XML)
+      expect(ran(runner, 'app_process')).toHaveLength(1)
+      expect(ran(runner, 'uiautomator')).toHaveLength(2)
+    })
+
+    it.each([
+      ['a failure inside the classes', 'ERROR java.lang.IllegalStateException: UiAutomationService already registered!\n'],
+      ['no window to read', 'ERROR: no active window to read\n'],
+    ])('falls back for one dump on %s, and tries the jar again next time', async (_, tree) => {
+      const runner = dumper({ tree, stock: XML })
+      const wrapper = new AdbWrapper(runner)
+      expect(await wrapper.dumpUiHierarchy('emulator-5554')).toBe(XML)
+      await wrapper.dumpUiHierarchy('emulator-5554')
+      expect(ran(runner, 'app_process')).toHaveLength(2)
+    })
+
+    it('runs one dump at a time on a device, since a second UiAutomation cannot connect', async () => {
+      let running = 0
+      let most = 0
+      const runner: AdbRunner = {
+        exec: vi.fn(async (...args: string[]) => {
+          if (!args.includes('app_process')) return ''
+          most = Math.max(most, ++running)
+          await new Promise((r) => setTimeout(r, 5))
+          running--
+          return XML
+        }),
+        execBinary: vi.fn(),
+        listAvds: vi.fn(async () => []),
+      }
+      const wrapper = new AdbWrapper(runner)
+      const reads = await Promise.all([1, 2, 3].map(() => wrapper.dumpUiHierarchy('emulator-5554')))
+      expect(reads).toEqual([XML, XML, XML])
+      expect(most).toBe(1)
+    })
+
+    it('goes on with the next dump after one that failed', async () => {
+      let trees = 0
+      const runner: AdbRunner = {
+        // The first read gets nothing from either dump; the one after it gets the tree.
+        exec: vi.fn(async (...args: string[]) => (args.includes('app_process') && trees++ > 0 ? XML : '')),
+        execBinary: vi.fn(),
+        listAvds: vi.fn(async () => []),
+      }
+      const wrapper = new AdbWrapper(runner)
+      const first = wrapper.dumpUiHierarchy('emulator-5554')
+      const second = wrapper.dumpUiHierarchy('emulator-5554')
+      await expect(first).rejects.toThrow(PlatformError)
+      await expect(second).resolves.toBe(XML)
+    })
+
+    // A wiped emulator comes back on the same serial with an empty /data/local/tmp.
+    it('pushes the jar again after a read that produced nothing it recognises', async () => {
+      const runner = dumper({ tree: 'Error: Could not find or load main class dev.tapflow.uidump.TreeDump\n', stock: XML })
+      const wrapper = new AdbWrapper(runner)
+      await wrapper.dumpUiHierarchy('emulator-5554')
+      await wrapper.dumpUiHierarchy('emulator-5554')
+      expect(ran(runner, 'push')).toHaveLength(2)
+    })
+
+    // With uiautomator dump after it, both must fit the relay's 15 s tree deadline.
+    it('gives the jar a shorter cap than the dump it falls back to', async () => {
+      const runner = dumper({ tree: '', stock: XML })
+      await new AdbWrapper(runner).dumpUiHierarchy('emulator-5554', 10)
+      expect(ran(runner, 'app_process')[0]).toContain('4')
+      expect(ran(runner, 'uiautomator')[0]).toContain('10')
+    })
+
+    it('falls back when the jar cannot be pushed', async () => {
+      const runner = dumper({ push: new Error('adb: error: failed to copy'), stock: XML })
+      expect(await new AdbWrapper(runner).dumpUiHierarchy('emulator-5554')).toBe(XML)
+      expect(ran(runner, 'app_process')).toHaveLength(0)
+    })
+
+    it('runs uiautomator dump under the device-side timeout command', async () => {
+      const runner = dumper({ tree: UNSUPPORTED, stock: XML })
+      await new AdbWrapper(runner).dumpUiHierarchy('emulator-5554')
+      expect(ran(runner, 'uiautomator')[0]).toEqual([
         '-s', 'emulator-5554', 'exec-out',
         'timeout', '10', 'uiautomator', 'dump', '/dev/tty',
-      )
+      ])
     })
 
     it('strips the trailing status line and returns clean XML', async () => {
-      const runner = mockRunner({ uiDump: `${XML}UI hierarchy dumped to: /dev/tty\n` })
-      const wrapper = new AdbWrapper(runner)
-      const xml = await wrapper.dumpUiHierarchy('emulator-5554')
-      expect(xml).toBe(XML)
+      const runner = dumper({ tree: UNSUPPORTED, stock: `${XML}UI hierarchy dumped to: /dev/tty\n` })
+      expect(await new AdbWrapper(runner).dumpUiHierarchy('emulator-5554')).toBe(XML)
     })
 
-    it('throws PlatformError when the timed-out dump produced no XML', async () => {
-      const runner = mockRunner({ uiDump: '' })
-      const wrapper = new AdbWrapper(runner)
-      await expect(wrapper.dumpUiHierarchy('emulator-5554')).rejects.toThrow(PlatformError)
+    it('throws PlatformError when neither dump produced XML', async () => {
+      const runner = dumper({ tree: '', stock: '' })
+      await expect(new AdbWrapper(runner).dumpUiHierarchy('emulator-5554')).rejects.toThrow(PlatformError)
     })
 
     it('throws PlatformError on truncated XML (dump killed mid-write)', async () => {
-      const runner = mockRunner({ uiDump: `<?xml version='1.0'?>\n<hierarchy rotation="0"><node ` })
-      const wrapper = new AdbWrapper(runner)
-      await expect(wrapper.dumpUiHierarchy('emulator-5554')).rejects.toThrow(PlatformError)
+      const cut = `<?xml version='1.0'?>\n<hierarchy rotation="0"><node `
+      const runner = dumper({ tree: cut, stock: cut })
+      await expect(new AdbWrapper(runner).dumpUiHierarchy('emulator-5554')).rejects.toThrow(PlatformError)
     })
   })
 
@@ -631,6 +969,17 @@ describe('AdbWrapper', () => {
       // Without reading the text this refusal is invisible: adb exits 0 and the device does not move.
       await expect(new AdbWrapper(runner as never).setPosture('emulator-5554', '9'))
         .rejects.toThrow(/refused/)
+    })
+  })
+
+  describe('keyguard', () => {
+    it('reads the keyguard from the window policy dump, and dismisses it through the window manager', async () => {
+      const runner = { exec: vi.fn().mockResolvedValue('      showing=true\n      secure=false\n'), execBinary: vi.fn(), listAvds: vi.fn() }
+      const adb = new AdbWrapper(runner as never)
+      expect(await adb.keyguardState('emulator-5554')).toEqual({ showing: true, secure: false })
+      expect(runner.exec).toHaveBeenCalledWith('-s', 'emulator-5554', 'shell', 'dumpsys', 'window', 'policy')
+      await adb.dismissKeyguard('emulator-5554')
+      expect(runner.exec).toHaveBeenCalledWith('-s', 'emulator-5554', 'shell', 'wm', 'dismiss-keyguard')
     })
   })
 

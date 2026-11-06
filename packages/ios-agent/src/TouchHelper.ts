@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'child_process'
 import { join } from 'path'
 import { createLogger } from '@tapflowio/agent-core'
 import { killWithSigkillFallback } from './childProcessKill.js'
+import { MIN_CONTACT_MS, type InputChannel } from './InputChannel.js'
 
 const logger = createLogger('ios-agent:touch-helper')
 
@@ -31,7 +32,11 @@ const READY_MARKER = 'touch-helper ready'
 // observed rather than a tight bound.
 const READY_DEADLINE_MS = 5_000
 
-export class TouchHelper {
+// Defined beside the interface both input channels implement, so FoldableInput does not reach into this
+// module for it; re-exported because callers and tests have always imported it from here.
+export { MIN_CONTACT_MS }
+
+export class TouchHelper implements InputChannel {
   private proc: ChildProcess | null = null
   // The process that received the current gesture's opening frame. Mid-gesture frames are only
   // meaningful to that one, so they are checked against it rather than against liveness alone.
@@ -42,8 +47,19 @@ export class TouchHelper {
   private ready = false
   private readyTimer: ReturnType<typeof setTimeout> | null = null
   private spawns: number[] = []
+  private readyWaiters: Array<(ready: boolean) => void> = []
+  // When the current touch went down, and the up held back until it has lasted `MIN_CONTACT_MS`.
+  private touchStartedAt = 0
+  // A single-finger touch is down in `gestureProc`: set when its open is delivered, cleared by its end, its cancel or a
+  // pinch. Not `ownsGesture()`, which stays true after a gesture ended until the next one opens — a cancel written then
+  // would reach a helper with nothing down.
+  private touchDown = false
+  private heldEnd: { timer: ReturnType<typeof setTimeout>; resolve: (sent: boolean) => void } | null = null
 
-  constructor(private readonly udid: string) {}
+  constructor(
+    private readonly udid: string,
+    private readonly minContactMs: number = MIN_CONTACT_MS,
+  ) {}
 
   start(): void {
     this.stopped = false
@@ -51,7 +67,10 @@ export class TouchHelper {
   }
 
   stop(): void {
+    // A held-back up is answered, not dropped: its caller is waiting on it to ack the tap.
+    this.releaseHeldEnd(false)
     this.stopped = true
+    this.settleReadyWaiters(false)
     this.clearReadyDeadline()
     killWithSigkillFallback(this.proc)
     this.proc = null
@@ -63,6 +82,16 @@ export class TouchHelper {
   // very much alive and must not be replaced, but a frame written to it is dropped on the floor.
   isReady(): boolean {
     return this.isRunning() && this.ready
+  }
+
+  whenReady(): Promise<boolean> {
+    if (this.isReady()) return Promise.resolve(true)
+    if (this.stopped) return Promise.resolve(false)
+    return new Promise((resolve) => this.readyWaiters.push(resolve))
+  }
+
+  private settleReadyWaiters(ready: boolean): void {
+    for (const resolve of this.readyWaiters.splice(0)) resolve(ready)
   }
 
   // Whether the helper process exists with an open pipe — the question a *replacement* decision
@@ -103,9 +132,16 @@ export class TouchHelper {
   }
 
   touchStart(x: number, y: number): boolean {
+    // Opened before the coordinates move on: a held-back up flushed by the open belongs to the last
+    // touch and carries its position. The helper releases at its own latch anyway (type 3 ignores the
+    // frame's coordinates), but a frame naming another touch's point is one protocol change from a
+    // tap on the wrong target.
+    const sent = this.openGesture(this.coordFrame(1, x, y))
+    this.touchDown = sent
     this.lastX = x
     this.lastY = y
-    return this.openGesture(this.coordFrame(1, x, y))
+    this.touchStartedAt = Date.now()
+    return sent
   }
 
   touchMove(x: number, y: number): boolean {
@@ -115,7 +151,49 @@ export class TouchHelper {
   }
 
   touchEnd(): boolean {
+    this.touchDown = false
     return this.continueGesture(this.coordFrame(3, this.lastX, this.lastY))
+  }
+
+  /**
+   * Lift the touch as cancelled, so the app does not take it for a tap (#1115). An up held back for the minimum contact
+   * is dropped, not sent: the cancel is the last word on that touch. Ownership goes with it, so the `input:touch:end` a
+   * leaving client sends next writes nothing. The helper sends an up where it cannot cancel (a mouse-path touch), so a
+   * touch is never left down.
+   */
+  touchCancel(): boolean {
+    this.releaseHeldEnd(false)
+    if (!this.touchDown) return false
+    this.touchDown = false
+    const sent = this.continueGesture(this.coordFrame(13, this.lastX, this.lastY))
+    this.gestureProc = null
+    return sent
+  }
+
+  /**
+   * `touchEnd`, once the touch has lasted `MIN_CONTACT_MS`. What a terminal frame from a client goes
+   * through; the answer is the same `touchEnd` gives, so an ack keeps meaning what it meant.
+   */
+  touchEndAfterMinContact(): Promise<boolean> {
+    const wait = this.touchStartedAt + this.minContactMs - Date.now()
+    if (wait <= 0 || this.stopped) return Promise.resolve(this.touchEnd())
+    // A second up for the same touch replaces nothing: answer the earlier one now, as a fresh up would.
+    if (this.heldEnd) this.releaseHeldEnd(this.touchEnd())
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.heldEnd = null
+        resolve(this.touchEnd())
+      }, wait)
+      this.heldEnd = { timer, resolve }
+    })
+  }
+
+  private releaseHeldEnd(sent: boolean): void {
+    const held = this.heldEnd
+    if (!held) return
+    this.heldEnd = null
+    clearTimeout(held.timer)
+    held.resolve(sent)
   }
 
   pressButton(usagePage: number, usage: number): boolean {
@@ -143,6 +221,7 @@ export class TouchHelper {
   }
 
   pinchStart(x1: number, y1: number, x2: number, y2: number): boolean {
+    this.touchDown = false
     return this.openGesture(this.twoFingerFrame(6, x1, y1, x2, y2))
   }
 
@@ -206,6 +285,10 @@ export class TouchHelper {
   // A gesture's opening frame. Self-contained, and it records which process is serving the
   // gesture so the frames that follow can be held to it.
   private openGesture(buf: Buffer): boolean {
+    // A new gesture while the last touch's up is still held back: that up goes first, now, so the two
+    // cannot overlap — a down written over an open touch moves it rather than taps, and an up landing
+    // inside a pinch lifts a finger the pinch is using.
+    if (this.heldEnd) this.releaseHeldEnd(this.touchEnd())
     const sent = this.sendSelfContained(buf)
     // Only a *delivered* open owns the gesture. Recording unconditionally looks equivalent and is
     // not: during the start-up window the open is refused while `this.proc` is a healthy process
@@ -298,6 +381,7 @@ export class TouchHelper {
           this.ready = true
           tail = ''
           this.clearReadyDeadline()
+          this.settleReadyWaiters(true)
         // Retain only enough to rejoin a marker split across two chunks.
         } else tail = seen.slice(-READY_MARKER.length)
       }

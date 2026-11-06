@@ -22,7 +22,7 @@
     <a href="https://github.com/jo-duchan/tapflow/releases"><img src="https://img.shields.io/github/v/release/jo-duchan/tapflow?include_prereleases&sort=semver" alt="Latest release" /></a>
     <a href="https://github.com/jo-duchan/tapflow/commits/main"><img src="https://img.shields.io/github/last-commit/jo-duchan/tapflow" alt="Last commit" /></a>
     <a href="https://www.bestpractices.dev/projects/15158"><img src="https://www.bestpractices.dev/projects/15158/badge" alt="OpenSSF Best Practices" /></a>
-    <img src="https://img.shields.io/badge/platform-macOS%20agent-lightgrey" alt="macOS Agent" />
+    <a href="https://badges.greensoftware.foundation/awards/sci/gsf-sci-2026-00003"><img src="https://img.shields.io/badge/GSF%20SCI-self--certified-2e7d6b" alt="GSF SCI self-certified (GSF-SCI-2026-00003)" /></a>
   </p>
 
   <p>
@@ -89,9 +89,9 @@ Browser (your team)  ←─ WebSocket ─→  Relay Server  ←─ WebSocket (ou
 
 ## What tapflow is not
 
-tapflow doesn't replace native mobile development tools. Mobile developers still use Xcode, Android Studio, and their build tooling. tapflow makes the *running* simulators and emulators accessible to the rest of the team through a browser, and it is not a device farm. It does have an automated QA axis — a deterministic flow runner and an MCP server for LLM agents — but wiring in external automation frameworks like WebDriverAgent or Appium is out of scope; tapflow ships its own minimal runner instead.
+tapflow doesn't replace native mobile development tools. Mobile developers still use Xcode, Android Studio, and their build tooling. tapflow makes the *running* simulators and emulators accessible to the rest of the team through a browser, and it is not a device farm. It does include automation — a deterministic flow runner, and an MCP server for LLM agents — but wiring in external automation frameworks like WebDriverAgent or Appium is out of scope; tapflow ships its own minimal runner instead.
 
-Where this is heading is laid out in [VISION.md](https://github.com/jo-duchan/tapflow/blob/main/VISION.md): growing manual QA into automation, only when you need it.
+Where this is heading is laid out in [VISION.md](https://github.com/jo-duchan/tapflow/blob/main/VISION.md): three ways to use one shared layer, and work that moves from something done once to something every build runs.
 
 ## Quick Start
 

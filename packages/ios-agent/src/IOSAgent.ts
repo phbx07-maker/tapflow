@@ -5,14 +5,23 @@ import { tmpdir } from 'os'
 import { randomUUID } from 'crypto'
 import { spawn } from 'child_process'
 import { WebSocket } from 'ws'
-import type { BootAbandonReason, ClipboardErrorPayload, Device, DeviceAgent, NetworkControlCapability, NetworkStatePayload, UIElement } from '@tapflowio/agent-core'
+import type { BootAbandonReason, ClipboardErrorPayload, Device, DeviceAgent, DevicePosture, NetworkControlCapability, NetworkStatePayload, PosturableAgent, UIElement } from '@tapflowio/agent-core'
+import type { RunResetStep } from '@tapflowio/agent-core/utils'
 import { createLogger, PlatformError, ValidationError, bootAbandonMessage, BOOT_NO_SESSION_STATE, SHUTDOWN_NO_SESSION_STATE, downloadBuild } from '@tapflowio/agent-core'
 import type {
-  AgentControlOutbound, InputErrorReason, ClipboardReplyBody, OpenUrlReplyBody,
-  AppInstallReplyBody, AppLaunchReplyBody, AppClearStateReplyBody, FormFactor,
+  AgentControlOutbound, AgentDevicesApplied, DeviceReport, InputErrorReason, ClipboardReplyBody, OpenUrlReplyBody,
+  AppInstallReplyBody, AppLaunchReplyBody, AppLaunchToAgent, LaunchOptions, AppClearStateReplyBody, FormFactor, ServiceTier, RunResetReport, RunResetRequest,
 } from '@tapflowio/protocol'
+import { appliedKeys, compactLaunchOptions, launchOptionsProblem } from '@tapflowio/protocol/launch'
+// Cross-platform button name → iOS device-chrome button name. Chrome uses hyphens and "power" (not "lock"); MCP's
+// vocabulary uses underscores. Names not listed (incl. the raw chrome names the dashboard sends) pass through. In
+// protocol so flow-runner refuses, before a run, exactly the names this handler would answer with a no-op.
+import { IOS_BUTTON_ALIASES } from '@tapflowio/protocol/buttons'
 
 const logger = createLogger('ios-agent')
+
+/** The run reset's pasteboard step, the wait for the clipboard queue included; one step's bound like the others. */
+const RUN_RESET_PASTEBOARD_TIMEOUT_MS = 10_000
 
 // Typed so a typo cannot ship silently — the viewer gates the whole clipboard bridge on this.
 // `full-reset` is honoured in `handleDeviceBoot`, which shuts a running device down before
@@ -21,7 +30,7 @@ const logger = createLogger('ios-agent')
 // actually took is per device and per app, and `network:state.available` carries that — the split the
 // protocol documents. Added last, after the handler and the boot-time arming, because the string on
 // its own is what puts a control on screen.
-const AGENT_CAPABILITIES: AgentCapability[] = ['clipboard', 'full-reset', 'network-control', 'build-download']
+const AGENT_CAPABILITIES: AgentCapability[] = ['clipboard', 'full-reset', 'network-control', 'build-download', 'launch-options', 'launch-env', 'touch-cancel']
 
 // Human prose for each reason. Not in `@tapflowio/protocol`: that package's main entry must stay
 // runtime-free so it erases under `import type` and never reaches the dashboard bundle — a lookup
@@ -40,14 +49,6 @@ const INPUT_ERROR_MESSAGES: Record<InputErrorReason, string> = {
   'not-session-owner': 'this input was addressed to a session the sender does not hold',
 }
 
-// Cross-platform button name → iOS device-chrome button name. Chrome uses
-// hyphens and "power" (not "lock"); MCP's vocabulary uses underscores. Names
-// not listed here (incl. the raw chrome names the dashboard sends) pass through.
-export const IOS_BUTTON_ALIASES: Record<string, string> = {
-  lock: 'power',
-  volume_up: 'volume-up',
-  volume_down: 'volume-down',
-}
 import {
   createResourceSampler,
   registerStreamWs,
@@ -62,6 +63,10 @@ import {
   type RelayLoss,
   type SleepBlocker,
   getMachineId,
+  sameServiceTier,
+  resetApps,
+  runResetSteps,
+  RUN_RESET_BUDGET_MS,
   isLocalhostWss,
   DEFAULT_BACKPRESSURE_BYTES,
   writeEnvelopeHeader,
@@ -70,12 +75,13 @@ import {
   CODEC_H264,
   CODEC_AUDIO,
   sendAudioYieldingToVideo,
+  DeviceListWatcher,
 } from '@tapflowio/agent-core/utils'
 import type { AudioFrame } from '@tapflowio/agent-core'
 import { SimctlWrapper, isDeviceMissingError, ClipboardTooLargeError, firstLine, launchFailureReason } from './SimctlWrapper.js'
 import { SimulatorNetwork } from './SimulatorNetwork.js'
 import { LeanStore } from './LeanStore.js'
-import { LEAN_LABELS } from './leanLabels.js'
+import { MANAGED_LABELS, labelsFor } from './serviceTiers.js'
 import {
   MAX_CLIPBOARD_BYTES, clipboardByteLength,
   CLIPBOARD_SENTINEL_PREFIX as SENTINEL_PREFIX, isClipboardSentinel as isSentinel,
@@ -89,8 +95,16 @@ import { ensureHelperApp, launchAudioHelper, isAudioSupported } from '@tapflowio
 import { enumerateSimPids } from './SimProcessTree.js'
 import { MjpegStreamer } from './MjpegStreamer.js'
 import { TouchHelper } from './TouchHelper.js'
+import type { InputChannel } from './InputChannel.js'
+import { FoldableInput } from './FoldableInput.js'
+import { GuestHelper, defaultGuestHelperNative, type GuestHelperNative } from './GuestHelper.js'
+import { PanelState, FOLD_SETTLE_MS, type PanelReading, type Rotation } from './PanelState.js'
+import { PhysicalOrientation, ORIENTATION_DEGREES, turned, type DeviceOrientation } from './PhysicalOrientation.js'
+import type { GuestOrientation } from './GuestHelper.js'
+import type { IntegratedScreen } from './panels.js'
 import { XCUITreeReader } from './XCUITreeReader.js'
-import { DeviceChromeLoader, type ChromeData } from './DeviceChromeLoader.js'
+import { DeviceChromeLoader, type ChromeData, type ChromePanel } from './DeviceChromeLoader.js'
+import { TypePanels, panelFrame } from './TypePanels.js'
 import { KEY_CODE_MAP, MODIFIER_BITS } from './KeyCodeMap.js'
 
 // whole-sim audio: how often to re-enumerate the simulator's process tree for new audio-producing
@@ -111,6 +125,8 @@ export function leanSupported(osVersion: string | undefined): boolean {
 }
 
 export interface IOSAgentOptions {
+  /** How often the device list is re-read for a relay that takes updates. Injectable for tests. */
+  deviceRereadMs?: number
   fps?: number
   intervalMs?: number
   reconnectDelays?: number[]
@@ -133,7 +149,67 @@ export interface IOSAgentOptions {
   /** Device frame loading. Under vitest the default points at directories that do not exist, so a suite never
    *  reads the developer's Xcode chrome or spends seconds rendering it. */
   chromeLoader?: DeviceChromeLoader
+  /** Which panel a multi-panel device shows (devicectl). Injectable so a suite never runs devicectl. */
+  panelState?: PanelState
+  /** Which way a multi-panel device is held (devicectl). Injectable for the same reason. */
+  physicalOrientation?: PhysicalOrientation
+  /** How a multi-panel device's in-simulator helper is spawned and found. Injectable for the same reason. */
+  guestHelperNative?: GuestHelperNative
+  /** How long a fold may take to light its panel before it counts as failed. Injectable so a suite does not
+   *  wait the real 10 s on the path where it never does. */
+  foldSettleMs?: number
+  /** How often a multi-panel device's lit panel is read while a session is on it, to follow a fold made
+   *  outside tapflow (DeviceHub). Injectable for the same reason. */
+  panelPollMs?: number
+  /** The same, once nothing has moved for `panelQuietMs`. Injectable for the same reason. */
+  panelIdlePollMs?: number
+  panelQuietMs?: number
+  /** How long a boot waits for a multi-panel device's helper to be ready. Injectable for the same reason. */
+  helperBootReadyMs?: number
+  /** How long a boot waits for a single-panel device's touch helper before announcing the device. Injectable for tests. */
+  touchReadyWaitMs?: number
 }
+
+// The postures of a multi-panel device (iPhone Duo), most closed first as the protocol requires. Two, not
+// DeviceHub's three: its `flat` (180°) lights the same panel as `open`, and a step between them would read
+// as a press that did nothing — the reason Android's list leaves out HALF_OPENED's twin. Labels match Android's.
+const FOLDABLE_POSTURES: DevicePosture[] = [{ id: 'closed', label: 'Folded' }, { id: 'open', label: 'Unfolded' }]
+// The angles DeviceHub's pose picker sweeps to (closed reads ≈3° after it). Unfolded is its flat pose, 180°, not
+// its half-open 130°: both light the same panel, and unfolded means opened all the way — 130 left DeviceHub
+// showing the device half open after tapflow unfolded it.
+const POSTURE_DEGREES: Record<string, number> = { closed: 0, open: 180 }
+// devicectl costs ~0.23 s a read, so this is a fold made outside tapflow showing up within a few seconds,
+// not a frame-rate watch. And only while something is moving: each read also costs ~0.2 s of CPU, so a 2 s
+// poll held ~18% of a core for as long as a session was open (measured, 8 GB Mac mini). Once nothing has
+// changed for PANEL_QUIET_MS it reads every PANEL_IDLE_POLL_MS — a fold in DeviceHub on a device left alone
+// shows within 6 s rather than 2 — and the first change it sees, or a fold or turn sent from tapflow, brings
+// it back.
+const PANEL_POLL_MS = 2_000
+const PANEL_IDLE_POLL_MS = 6_000
+const PANEL_QUIET_MS = 30_000
+// How long a boot waits for a multi-panel device's helper. A helper that dies without saying `fatal` is
+// relaunched on a rolling budget for ever, which is right for a session already on the device and wrong for a
+// boot, which would otherwise never answer. Four of the helper's own 15 s start-up deadlines.
+const HELPER_BOOT_READY_MS = 60_000
+// How long a boot holds `device:ready` for a single-panel device's touch helper (#1114). The helper is replaced on every
+// boot and drops what it is sent until it says it is ready — 180–250ms when measured, at a boot and after a death — so a
+// client that acts on `ready` at once was refused its first input. The same as `TouchHelper`'s own start-up deadline:
+// a helper not ready by then is being replaced, and `ready` goes out anyway, leaving the input refused with
+// `channel-starting` as before rather than a device with a picture and no boot answer.
+const TOUCH_READY_WAIT_MS = 5_000
+// How long a turn sent through the helper has to show up in `devicectl device orientation get`. M1 read each
+// one back 2.5 s after sending and every one had landed; the wait ends as soon as it does.
+const ROTATE_SETTLE_MS = 3_000
+// `rotation-helper` takes UIInterfaceOrientation's names, whose landscapes are the device's the other way round:
+// what it calls `landscapeRight` devicectl reads back as `landscapeLeft` (measured, Xcode 27 host, iOS 26.5).
+const PURPLE_ARGS: Record<DeviceOrientation, 'portrait' | 'landscapeLeft' | 'landscapeRight' | 'portraitUpsideDown'> = {
+  portrait: 'portrait', landscapeRight: 'landscapeLeft', portraitUpsideDown: 'portraitUpsideDown', landscapeLeft: 'landscapeRight',
+}
+// The helper's labels are the physical orientations' own names, on both of the Duo's panels (measured).
+const ORIENT_LABELS: Record<DeviceOrientation, GuestOrientation> = {
+  portrait: 'portrait', landscapeRight: 'landscape-right', portraitUpsideDown: 'pud', landscapeLeft: 'landscape-left',
+}
+
 
 interface DeviceState {
   sessionId: string
@@ -149,7 +225,8 @@ interface DeviceState {
   /** Seqs held by a `handleDeviceBoot` that has not returned yet. */
   bootsInFlight: Set<number>
   deviceId: string
-  touchHelper: TouchHelper | null
+  /** The device's input channel — `TouchHelper` or `FoldableInput`, chosen in `createInputChannel` only. */
+  touchHelper: InputChannel | null
   // Device-booted flag for truthful input acks — set on device:boot, cleared on shutdown; false after a reconnect until the ack path re-verifies once via simctl.
   booted: boolean
   streamWs: WebSocket | null
@@ -158,8 +235,14 @@ interface DeviceState {
   // request an on-demand IDR for drop-to-keyframe recovery. null on the MjpegStreamer path.
   captureStreamer: ScreenCaptureStreamer | null
   bootSeq: number
-  orientation: 'portrait' | 'landscapeRight'
   loadedChrome: ChromeData | null
+  /** The boot's first frame load has finished, whatever it returned — `resendChrome`'s gate. Not `loadedChrome`:
+   *  a model frame that failed to load left it null, and the lit panel's frame was then never sent. */
+  chromeSettled: boolean
+  /** The `streamRotation` the last `session:chrome` carried — a turn within one panel re-sends the same frame. */
+  sentRotation: ChromeData['streamRotation']
+  /** The `scaleBasis` the last `session:chrome` carried. */
+  sentBasis: number | undefined
   // tracks whether the software keyboard is currently visible so we can send ⌘K
   // in the correct direction. reset to false on any hardware key event because
   // iOS auto-hides the software keyboard whenever a hardware key is pressed.
@@ -183,7 +266,7 @@ interface DeviceState {
   audioVolume: number
 }
 
-export class IOSAgent implements DeviceAgent, NetworkControlCapability {
+export class IOSAgent implements DeviceAgent, NetworkControlCapability, PosturableAgent {
   private readonly simctl: SimctlWrapper
   private readonly network: SimulatorNetwork
   private readonly fps: number
@@ -257,6 +340,38 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
   // queries by bundleId; kept outside DeviceState so it survives a relay reconnect
   // (which clears deviceStates) while the app keeps running in the simulator.
   private lastBundleIds = new Map<string, string>()
+  // **A multi-panel device (iPhone Duo) is known per device id, from the connect, not from a boot.** A
+  // reconnect re-seeds sessions with no `device:boot`, and `ensureTouchHelper` then builds the channel with
+  // nothing else to go on — so the answer must already be here, or an agent restart would hand the Duo an
+  // Indigo channel that answers success and lands nowhere.
+  private multiPanelDevices = new Set<string>()
+  // Each device's type, from the connect: re-sending a panel's frame after a fold has no boot to read it from.
+  private deviceTypeIds = new Map<string, string>()
+  // The guest helper and the panels' display UUIDs are keyed by device and live outside `DeviceState`:
+  // every relay reconnect rebuilds that map, and stopping the helper there would hide the fold control
+  // (no helper, no postures) until something respawned it. They are stopped by the device's own teardown
+  // — `stopGuest` — and nowhere else.
+  private readonly guests = new Map<string, GuestHelper>()
+  private readonly guestScreens = new Map<string, Map<number, IntegratedScreen>>()
+  private readonly panelState: PanelState
+  private readonly physical: PhysicalOrientation
+  // A multi-panel device type's panels: each one's native turn, and the scale every panel is drawn at.
+  private readonly typePanels: TypePanels
+  private readonly guestHelperNative: GuestHelperNative
+  private readonly foldSettleMs: number
+  private readonly panelPollMs: number
+  private readonly panelIdlePollMs: number
+  private readonly panelQuietMs: number
+  private readonly helperBootReadyMs: number
+  private readonly touchReadyWaitMs: number
+  private readonly panelPolls = new Map<string, ReturnType<typeof setTimeout>>()
+  // When each device's panel or orientation last moved, or tapflow last moved it: the poll is fast after that.
+  private readonly panelActivity = new Map<string, number>()
+  private readonly panelRechecks = new Map<string, ReturnType<typeof setTimeout>>()
+  // A posture change in flight per device: a second press during a fold is a double-press, dropped like Android's.
+  private readonly posturing = new Set<string>()
+  // The posture last reported per device, so the poll reports only a change.
+  private readonly reportedPosture = new Map<string, string | null>()
   private readonly uiTreeReader = new XCUITreeReader()
   // Holds a macOS power assertion while connected so the host doesn't idle-throttle the
   // simulator capture/encode when the Mac is unattended. No-op off macOS.
@@ -270,7 +385,14 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
    *  lookup fails this is still right — and the relay overwrites device fields on every register, so
    *  falling back to nothing would blank a form factor it already had until the next reconnect. */
   private formFactors = new Map<string, FormFactor>()
+  /** Device type → integrated panels, from every lookup that answered. See `offerDevices` for why it only grows. */
+  private panelCounts = new Map<string, number>()
+  /** Multi-panel devices already reported as not offered, so a re-read does not say it again every 30 s. */
+  private unofferedSaid = new Set<string>()
+  /** Re-reads the device list for a relay that takes `agent:devices` (#1085). */
+  private readonly deviceWatcher: DeviceListWatcher
   private resourcesTimer: ReturnType<typeof setInterval> | null = null
+  private resourcesInFlight: WebSocket | null = null
   private readonly resources = createResourceSampler()
   private _stopping = false
   private _reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -298,7 +420,20 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
     // reason, as `sleepBlocker` below.
     this.lean = options.lean ?? false
     // Never the host's real store under vitest, for the reason given for `network` just below.
-    this.leanStore = options.leanStore ?? new LeanStore(process.env.VITEST ? path.join(tmpdir(), 'tapflow-no-lean-store') : undefined)
+    this.panelState = options.panelState ?? new PanelState()
+    // Never the host's devicectl under vitest: every single-panel boot reads the orientation, and on an Xcode 27
+    // host a real call would read whatever simulator the developer has under that udid. A suite gets the
+    // Xcode 26 answer — unreadable, so tapflow remembers — unless it injects one.
+    this.physical = options.physicalOrientation ?? new PhysicalOrientation(process.env.VITEST
+      ? { readOrientation: () => Promise.reject(new Error('no devicectl under vitest')) } : undefined)
+    this.guestHelperNative = options.guestHelperNative ?? defaultGuestHelperNative
+    this.foldSettleMs = options.foldSettleMs ?? FOLD_SETTLE_MS
+    this.panelPollMs = options.panelPollMs ?? PANEL_POLL_MS
+    this.panelIdlePollMs = options.panelIdlePollMs ?? PANEL_IDLE_POLL_MS
+    this.panelQuietMs = options.panelQuietMs ?? PANEL_QUIET_MS
+    this.helperBootReadyMs = options.helperBootReadyMs ?? HELPER_BOOT_READY_MS
+    this.touchReadyWaitMs = options.touchReadyWaitMs ?? TOUCH_READY_WAIT_MS
+    this.leanStore = options.leanStore ?? new LeanStore(process.env.VITEST ? path.join(tmpdir(), 'tapflow-no-lean-store') : undefined, MANAGED_LABELS)
     this.network = options.network ?? new SimulatorNetwork(
       this.simctl,
       process.env.VITEST ? { filterHostBinary: path.join(tmpdir(), 'tapflow-no-filter-host') } : {},
@@ -314,9 +449,16 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
     this.chromeLoader = options.chromeLoader ?? new DeviceChromeLoader(process.env.VITEST
       ? { run: () => Promise.reject(new Error('no chrome under vitest')) }
       : {})
+    this.typePanels = new TypePanels(this.simctl, this.chromeLoader)
     this.deviceFilter = options.deviceFilter
     this.token = options.token
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 10_000
+    this.deviceWatcher = new DeviceListWatcher({
+      read: async () => this.offerDevices(await this.simctl.listDevices(RECONNECT_LIST_TIMEOUT_MS), false),
+      send: (devices) => { if (this.ws) this.sendOn(this.ws, { type: 'agent:devices', devices }) },
+      onReadError: (e) => logger.debug(`device list re-read failed, trying again later: ${e instanceof Error ? e.message : String(e)}`),
+      intervalMs: options.deviceRereadMs,
+    })
     // No-op under vitest so the suite never spawns real `caffeinate` processes.
     this.sleepBlocker = options.sleepBlocker ?? (process.env.VITEST ? { acquire() {}, release() {} } : createSleepBlocker())
   }
@@ -345,22 +487,10 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
     this.relayUrl = relayUrl
     const allDevices = await this.simctl.listDevices(listTimeoutMs)
     this.revertLeftoverLean(allDevices)
-    const devices = this.deviceFilter
-      ? allDevices.filter((d) => d.name === this.deviceFilter || d.id === this.deviceFilter)
-      : allDevices
     // A `disconnect()` during this await or the one above does not cancel the connect. Every caller
     // today exits the process on the next line (the CLI's SIGINT handlers); one that keeps running
     // needs a generation check here before the socket is built.
-    // An answer the lookup cannot give costs the field, not the register: a viewer draws a device with
-    // no form factor as a phone, which is what it did before there was one. A reconnect falls back to
-    // the last answer rather than to none (see `formFactors`).
-    const formFactors = await this.simctl.formFactorsByType().then(
-      (map) => (this.formFactors = map),
-      (e: unknown) => {
-        logger.warn(`device types unavailable, registering with the last known form factors: ${e instanceof Error ? e.message : String(e)}`)
-        return this.formFactors
-      },
-    )
+    const offered = await this.offerDevices(allDevices, true)
 
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(relayUrl, this.wsClientOptions())
@@ -382,19 +512,12 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
           capabilities: AGENT_CAPABILITIES,
           agentId: getMachineId(),
           agentName: os.hostname(),
-          devices: devices.map((d) => ({
-            id: d.id,
-            name: d.name,
-            platform: d.platform,
-            status: d.status,
-            osVersion: d.osVersion,
-            formFactor: d.typeId ? formFactors.get(d.typeId) : undefined,
-          })),
+          devices: offered,
         })
       })
 
       ws.once('message', (data) => {
-        let msg: { type?: string; registeredSessions?: unknown }
+        let msg: { type?: string; registeredSessions?: unknown; features?: unknown }
         try {
           msg = JSON.parse(data.toString())
         } catch {
@@ -414,7 +537,13 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
           )
           ws.on('message', (d) => {
             try {
-              const m = JSON.parse(d.toString()) as { type?: unknown; sessionId?: unknown }
+              const m = JSON.parse(d.toString()) as { type?: unknown; sessionId?: unknown; added?: unknown; removed?: unknown }
+              // The one relay message that names no session: it is about the device list as a whole.
+              if (m.type === 'agent:devices-applied') {
+                const applied = m as AgentDevicesApplied
+                this.applyDevices(applied.added ?? [], applied.removed ?? [])
+                return
+              }
               // Every type `handleRelayMessage` dispatches is session-scoped, and the relay resolves the
               // session before forwarding — so a message without one did not come from that path. Rejecting
               // it here is what lets the dispatcher declare `sessionId: string` instead of threading an
@@ -423,8 +552,11 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
               this.handleRelayMessage(m as { type: string; sessionId: string; requestId?: string; payload?: unknown })
             } catch { /* ignore malformed */ }
           })
-          this.reportResources()
-          this.resourcesTimer = setInterval(() => this.reportResources(), 5000)
+          void this.reportResources()
+          this.resourcesTimer = setInterval(() => { void this.reportResources() }, 5000)
+          // Only a relay that said it takes `agent:devices`: an older one would drop each with a log line, and
+          // the sessions it never made would leave nothing for the list to be about.
+          if (Array.isArray(msg.features) && msg.features.includes('device-updates')) this.deviceWatcher.start(offered)
           this.lastPingAt = null
           this.lastSocketError = undefined
           ws.on('ping', () => { this.lastPingAt = Date.now() })
@@ -466,6 +598,93 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
     })
   }
 
+  /**
+   * What this agent offers the relay out of `allDevices`: the `--device` filter, each device's form factor, and
+   * multi-panel devices left out where this Mac cannot drive them. Shared by the register and the periodic re-read
+   * (#1085), so the two cannot offer different lists.
+   *
+   * `refresh` re-reads every device type and panel count, which a connect does. A re-read asks only about types it has
+   * not seen, and only ever adds to what it knows: a type's panels do not change, and `integratedPanelCounts` reads a
+   * plist it cannot open as one panel, so asking again could drop a Duo that is in use onto the Indigo path, where
+   * input answers success and lands nowhere.
+   */
+  private async offerDevices(allDevices: Device[], refresh: boolean): Promise<DeviceReport[]> {
+    const devices = this.deviceFilter
+      ? allDevices.filter((d) => d.name === this.deviceFilter || d.id === this.deviceFilter)
+      : allDevices
+    // An answer the lookup cannot give costs the field, not the register: a viewer draws a device with
+    // no form factor as a phone, which is what it did before there was one. A reconnect falls back to
+    // the last answer rather than to none (see `formFactors`).
+    if (refresh || allDevices.some((d) => d.typeId && !this.formFactors.has(d.typeId))) {
+      await this.simctl.formFactorsByType().then(
+        (map) => { this.formFactors = map },
+        (e: unknown) => {
+          logger.warn(`device types unavailable, registering with the last known form factors: ${e instanceof Error ? e.message : String(e)}`)
+        },
+      )
+    }
+    // Whether each device has more than one integrated panel. A failed lookup keeps the last answer, like the
+    // form factors above; with no answer at all every device stays on the Indigo path, which is how a
+    // multi-panel device behaved before this existed. Wrapped so a simctl without the method cannot throw here.
+    const types = [...new Set(allDevices.flatMap((d) => (d.typeId ? [d.typeId] : [])))]
+    const ask = refresh ? types : types.filter((t) => !this.panelCounts.has(t))
+    if (ask.length > 0) {
+      await Promise.resolve()
+        .then(() => this.simctl.integratedPanelCounts(ask))
+        .then(
+          (counts) => { for (const [type, n] of counts) this.panelCounts.set(type, n) },
+          (e: unknown) => logger.warn(`could not read the devices' panels, keeping the last answer: ${e instanceof Error ? e.message : String(e)}`),
+        )
+    }
+    const multiPanel = allDevices.filter((d) => d.typeId && (this.panelCounts.get(d.typeId) ?? 1) > 1).map((d) => d.id)
+    const typeIds = allDevices.flatMap((d) => (d.typeId ? [[d.id, d.typeId] as const] : []))
+    if (refresh) {
+      this.multiPanelDevices = new Set(multiPanel)
+      this.deviceTypeIds = new Map(typeIds)
+    } else {
+      for (const id of multiPanel) this.multiPanelDevices.add(id)
+      for (const [id, type] of typeIds) this.deviceTypeIds.set(id, type)
+    }
+    // **A multi-panel device this Mac cannot drive is not offered.** Its input has no other path, so listing it
+    // would let a tester — or an MCP agent's `list_devices` — pick a device that boots and then refuses.
+    let offered = devices
+    if (devices.some((d) => this.multiPanelDevices.has(d.id))) {
+      const reason = await this.guestHelperNative.unavailableReason().catch((e: unknown) => String(e))
+      if (reason) {
+        const left = devices.filter((d) => this.multiPanelDevices.has(d.id))
+        // Said once per device, not on every re-read.
+        const unsaid = left.filter((d) => !this.unofferedSaid.has(d.id))
+        if (unsaid.length > 0) logger.warn(`not offering ${unsaid.map((d) => d.name).join(', ')}: ${reason}`)
+        for (const d of left) this.unofferedSaid.add(d.id)
+        offered = devices.filter((d) => !this.multiPanelDevices.has(d.id))
+      }
+    }
+    return offered.map((d) => ({
+      id: d.id,
+      name: d.name,
+      platform: d.platform,
+      status: d.status,
+      osVersion: d.osVersion,
+      // A device with more than one panel folds, whatever its product family says (the Duo is an iPhone).
+      formFactor: this.multiPanelDevices.has(d.id) ? 'foldable' : d.typeId ? this.formFactors.get(d.typeId) : undefined,
+      serviceTier: this.reportedTier(d),
+    }))
+  }
+
+  /** The relay made sessions for devices that appeared and removed the ones for devices that left (#1085). A removed
+   *  session had nobody on it, so there is nothing to tell anyone: its state is retired as a reconnect retires it. */
+  private applyDevices(added: Array<{ deviceId: string; sessionId: string }>, removed: Array<{ deviceId: string; sessionId: string }>): void {
+    for (const { sessionId } of removed) {
+      const state = this.deviceStates.get(sessionId)
+      if (!state) continue
+      this.bumpBootSeq(state, 'shut-down')
+      this.cleanupDeviceState(state)
+      this.deviceStates.delete(sessionId)
+      if (![...this.deviceStates.values()].some((s) => s.deviceId === state.deviceId)) this.stopGuest(state.deviceId)
+    }
+    this.initDeviceStates(added.filter(({ sessionId }) => !this.deviceStates.has(sessionId)))
+  }
+
   private initDeviceStates(
     registeredSessions: Array<{ deviceId: string; sessionId: string }>,
   ): void {
@@ -481,8 +700,10 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
         bootSeq: 0,
         bootAbandon: new Map(),
         bootsInFlight: new Set(),
-        orientation: 'portrait',
         loadedChrome: null,
+        chromeSettled: false,
+        sentRotation: undefined,
+        sentBasis: undefined,
         softKeyboardVisible: false,
         acceptH264: false,
         secureContext: false,
@@ -501,11 +722,13 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
     this._stopping = true
     if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null }
     if (this.resourcesTimer) { clearInterval(this.resourcesTimer); this.resourcesTimer = null }
+    this.deviceWatcher.stop()
     for (const state of this.deviceStates.values()) {
       this.bumpBootSeq(state, 'relay-lost')
       this.cleanupDeviceState(state)
     }
     this.deviceStates.clear()
+    for (const deviceId of [...this.guests.keys()]) this.stopGuest(deviceId)
     this.uiTreeReader.stop()
     // The liveness watcher outlives every device it was started for, so it is stopped here with the
     // other things that tick. It is `unref`'d, which is why nobody noticed it had no caller.
@@ -523,6 +746,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
   private _scheduleReconnect(loss?: RelayLoss): void {
     if (this._stopping) return
     if (this.resourcesTimer) { clearInterval(this.resourcesTimer); this.resourcesTimer = null }
+    this.deviceWatcher.stop()
     for (const state of this.deviceStates.values()) {
       // Invalidate any boot still in flight against this state. The map is dropped just below, but a
       // `handleDeviceBoot` awaiting simctl holds its own reference and its seq would still match, so it
@@ -557,22 +781,37 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
     }, delay)
   }
 
-  private reportResources(): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return
-    const bootedCount = Array.from(this.deviceStates.values()).filter((s) => s.streamReader !== null).length
-    const slotsTotal = this.deviceStates.size
-    const { memUsedMB, memTotalMB } = this.resources.getMemoryUsage()
-    this.sendOn(this.ws, {
-      type: 'agent:resources',
-      resources: {
-        cpuPercent: this.resources.getCpuPercent(),
-        memUsedMB,
-        memTotalMB,
-        slotsAvailable: Math.max(0, slotsTotal - bootedCount),
-        slotsTotal,
-        reportedAt: Date.now(),
-      },
-    })
+  /** Samples off the event loop, then reports. One sample at a time per socket, so a slow one (bounded by its
+   *  1 s timeout) is not stacked by the next tick; keyed by socket, so a reconnect is not skipped behind the
+   *  old socket's sample. Slots and the clock are read after the sample, when the report leaves. */
+  private async reportResources(): Promise<void> {
+    const ws = this.ws
+    if (!ws || ws.readyState !== WebSocket.OPEN || this.resourcesInFlight === ws) return
+    this.resourcesInFlight = ws
+    try {
+      const [{ memUsedMB, memTotalMB }, memoryPressure] = await Promise.all([
+        this.resources.getMemoryUsage(),
+        this.resources.getMemoryPressure(),
+      ])
+      // A reconnect while sampling replaced the socket: this report has nowhere to go.
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return
+      const bootedCount = Array.from(this.deviceStates.values()).filter((s) => s.streamReader !== null).length
+      const slotsTotal = this.deviceStates.size
+      this.sendOn(ws, {
+        type: 'agent:resources',
+        resources: {
+          cpuPercent: this.resources.getCpuPercent(),
+          memUsedMB,
+          memTotalMB,
+          slotsAvailable: Math.max(0, slotsTotal - bootedCount),
+          slotsTotal,
+          reportedAt: Date.now(),
+          memoryPressure,
+        },
+      })
+    } finally {
+      if (this.resourcesInFlight === ws) this.resourcesInFlight = null
+    }
   }
 
   private cleanupDeviceState(state: DeviceState): void {
@@ -586,16 +825,20 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
     state.streamReader?.cancel().catch(() => { /* an errored stream rejects cancel(); unhandled, it ends the CLI */ })
     state.streamReader = null
     state.captureStreamer = null // reader.cancel() kills the helper proc; drop the ref so a stale requestKeyframe() no-ops
-    if (state.audioPoll) { clearInterval(state.audioPoll); state.audioPoll = null }
-    state.audioStreamer?.stop() // closes the loopback server → the helper sees EOF and exits
-    state.audioStreamer = null
-    state.audioPort = 0
-    state.audioPids = null
+    this.stopAudioCapture(state)
     state.touchHelper?.stop()
     state.touchHelper = null
     state.booted = false
     state.streamWs?.close()
     state.streamWs = null
+  }
+
+  private stopAudioCapture(state: DeviceState): void {
+    if (state.audioPoll) { clearInterval(state.audioPoll); state.audioPoll = null }
+    state.audioStreamer?.stop() // closes the loopback server → the helper sees EOF and exits
+    state.audioStreamer = null
+    state.audioPort = 0
+    state.audioPids = null
   }
 
   /** Resolves `false` when a newer boot or a relay loss retired this one during the chrome load, in which case
@@ -610,7 +853,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
     // now that a helper revives itself on death, an orphan would also keep respawning with
     // nobody left holding a reference to stop it.
     state.touchHelper?.stop()
-    state.touchHelper = new TouchHelper(device.id)
+    state.touchHelper = this.createInputChannel(device.id)
     state.touchHelper.start()
     this.sendOn(this.ws, {
       type: 'session:deviceInfo',
@@ -623,17 +866,35 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
     // Awaited where it used to block: a cold load is seconds of swift renders. A newer boot or a shutdown can
     // land meanwhile, so the result is stored only after the seq is checked — otherwise a slow stale load
     // would overwrite the chrome a faster newer boot already set, and the button path reads it.
-    const chrome = await this.chromeLoader.load(device.typeId ?? device.name)
+    // A multi-panel device shows its lit panel's frame; until the panels are known it gets the model's, and
+    // `applyLitPanel` replaces it once they are.
+    // A multi-panel device's scale comes with its first frame, from its type, so a viewer sizes it once.
+    const multiPanel = this.multiPanelDevices.has(device.id) && device.typeId
+    const [chrome, basis] = await Promise.all([
+      this.chromeLoader.load(device.typeId ?? device.name, this.chromePanel(device.id)),
+      multiPanel ? this.typePanels.scaleBasis(multiPanel) : undefined,
+    ])
     if (seq !== state.bootSeq) return false
     const ws = this.ws
     if (ws?.readyState !== WebSocket.OPEN) return true
     state.loadedChrome = chrome
-    if (!chrome) return true
+    state.chromeSettled = true
+    if (!chrome) {
+      // The model's frame did not load; the lit panel's has its own and may.
+      if (this.multiPanelDevices.has(device.id)) void this.resendChrome(device.id)
+      return true
+    }
+    state.sentRotation = this.chromeRotation(device.id)
+    state.sentBasis = basis
     this.sendOn(ws, {
       type: 'session:chrome',
       sessionId: state.sessionId,
-      payload: chrome,
+      payload: this.forViewer(chrome, state.sentRotation, state.sentBasis),
     })
+    // A multi-panel device's panels can become known while the load above was running — the helper reads them
+    // in parallel with the boot — and the frame just sent may be the model's. Settled here, from whichever
+    // side finishes last: `resendChrome` replaces it only if the lit panel's frame differs.
+    if (this.multiPanelDevices.has(device.id)) void this.resendChrome(device.id)
     return true
   }
 
@@ -657,7 +918,11 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
         external: state.external,
         override: process.env.TAPFLOW_IOS_MAX_SIZE ?? process.env.TAPFLOW_MAX_SIZE,
       })
-      const capture = new ScreenCaptureStreamer(state.deviceId, this.fps, useH264 ? 'h264' : 'jpeg', maxSize)
+      // A multi-panel device is captured at its lit panel; a restart re-applies it here, since a stdin switch
+      // lives only as long as the helper it was written to.
+      const panel = this.multiPanelDevices.has(state.deviceId) ? this.litPanel(state.deviceId) : null
+      const capture = new ScreenCaptureStreamer(state.deviceId, this.fps, useH264 ? 'h264' : 'jpeg', maxSize,
+        panel ? { width: panel.width, height: panel.height } : null)
       state.captureStreamer = capture
       stream = capture.start()
     }
@@ -790,7 +1055,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
   // `requestId` is a parameter, never a field on `state`: `bootSeq` exists because two boots overlap,
   // and a correlator hoisted onto shared state would answer the first request with the second's id.
   // Optional because the relay's idle timer boots nothing — but every *browser* boot carries one.
-  private async handleDeviceBoot(sessionId: string, deviceId: string, fullErase = false, acceptH264 = false, tier?: { secureContext: boolean; external: boolean }, requestId?: string): Promise<void> {
+  private async handleDeviceBoot(sessionId: string, deviceId: string, fullErase = false, acceptH264 = false, tier?: { secureContext: boolean; external: boolean }, requestId?: string, automation = false, serviceTier?: ServiceTier, runReset?: RunResetRequest): Promise<void> {
     const state = this.deviceStates.get(sessionId)
     // Split, because the two halves are not the same kind of nothing. No open control channel means the
     // answer itself has nowhere to go, so this is the one abandonment that stays silent — and the caller
@@ -817,6 +1082,9 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
       state.streamReader?.cancel().catch(() => { /* an errored stream rejects cancel(); unhandled, it ends the CLI */ })
       state.streamReader = null
       state.captureStreamer = null // reader.cancel() kills the helper proc; drop the ref so a stale requestKeyframe() no-ops
+      // A boot of a device that is already running starts its own capture below. Without stopping the
+      // last one here, every re-boot orphaned an audiotap-helper and left its poll running.
+      this.stopAudioCapture(state)
       state.touchHelper?.stop()
       state.touchHelper = null
       state.booted = false
@@ -829,6 +1097,17 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
 
       const target = devices.find((d) => d.id === deviceId)
       if (!target) throw new PlatformError(`Device not found: ${deviceId}`)
+      // A running device on another tier than the run asked for is restarted onto it: the services have to be off
+      // from launch, and replaying on whatever the last boot left is what the tier exists to stop.
+      const retier = !fullErase && target.status === 'booted' && serviceTier !== undefined && leanSupported(target.osVersion)
+        && !sameServiceTier(this.leanStore.currentTier(deviceId), serviceTier)
+      // Read before anything below changes it: a Full reset shuts the device down itself, and `unknown`
+      // (booting, shutting down) is a device paying a boot's cost now.
+      const cold = fullErase || retier || target.status !== 'booted'
+      // A device this boot brings up gets a new helper and fresh readings. One left from before was serving a
+      // simulator that is gone — shut down outside tapflow (DeviceHub quitting takes every one), or about to be
+      // — and kept, the boot waited out its respawn cooldown and started from the panel lit before.
+      if (cold) this.stopGuest(deviceId)
 
       if (fullErase) {
         // `simctl erase` only accepts a shut-down device, and a device is often already running —
@@ -844,12 +1123,14 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
         // This makes an unwanted reset *succeed* rather than fail, so it is only safe alongside the
         // dashboard change that consumes the toggle after one use. The erase failing is what used
         // to stand between a stale toggle and a wiped device.
+        // A runner still starting for this device would boot it back up mid-erase (`test-without-building` boots its
+        // destination), and one already serving would outlive the simulator it reads.
+        this.uiTreeReader.stopIfDevice(deviceId)
         if (target.status !== 'shutdown') await this.simctl.shutdown(deviceId)
         // The shutdown is an await, so a newer boot for this device may have overtaken us while it
         // ran. Without this check the superseded boot goes on to erase a device the tester has
         // since re-picked with the toggle off — the exact wipe-with-no-click this issue is about.
         if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
-        this.prepareLean(target)
         try {
           await this.simctl.erase(deviceId)
         } catch (err) {
@@ -871,6 +1152,9 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
           }
           throw err
         }
+        // After the erase, not before: a failed erase boots the device back as it was found, and the tier is part of
+        // that. The overrides live on the host, so the erase does not touch them either way.
+        this.prepareTier(target, serviceTier)
         await this.simctl.boot(deviceId)
       } else {
         // Unconditionally, including when the list above said `booted`. That reading is already
@@ -880,9 +1164,17 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
         // deadline to discover. `SimctlWrapper.boot` swallows `Unable to boot device in current
         // state: Booted`, so re-issuing it for a device that really is up costs one no-op
         // subprocess and makes "the wait only ever runs after a boot was accepted" true.
-        if (target.status === 'shutdown') this.prepareLean(target)
-        else if (this.lean && !this.leanStore.isApplied(deviceId)) {
-          logger.info(`Lean mode: ${target.name} is already running, so it applies from its next boot`)
+        if (retier) {
+          logger.info(`Service tier: restarting ${target.name} onto ${serviceTier!.name}`)
+          // As for a Full reset: a runner starting for this device would boot it back up mid-change.
+          this.uiTreeReader.stopIfDevice(deviceId)
+          await this.simctl.shutdown(deviceId)
+          if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
+          this.prepareTier(target, serviceTier)
+        } else if (target.status === 'shutdown') {
+          this.prepareTier(target, serviceTier)
+        } else if (leanSupported(target.osVersion) && !sameServiceTier(this.leanStore.currentTier(deviceId), this.defaultTier())) {
+          logger.info(`Service tier: ${target.name} is already running, so ${this.defaultTier().name} applies from its next boot`)
         }
         await this.bootWithZombieRecovery(deviceId)
       }
@@ -900,6 +1192,10 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
       // twice a second against a device that is now deliberately off — for the rest of the deadline,
       // with nothing left that wants the answer.
       const bootedDevice = await this.simctl.waitUntilBooted(deviceId, { isStale: () => seq !== state.bootSeq })
+      // Before anything runs on the device: the network arm below starts nothing, and the run installs its app after the
+      // ready. Clearing an app now and installing it after leaves a clean container.
+      const runResetReport = runReset ? await this.resetForRun(deviceId, runReset, () => seq !== state.bootSeq) : undefined
+      if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
       // Arm the network injection while nothing is running on the device yet — dyld reads the
       // environment at process start, so anything launched before this is unhooked for its whole life.
       // Best-effort: the network toggle is opt-in and a device that cannot be armed says so through
@@ -907,23 +1203,70 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
       await this.network.arm(deviceId).catch((e: unknown) => {
         logger.warn('could not arm the network injection:', (e as Error).message)
       })
-      // **Stand it up (#910).** A fresh viewer always starts portrait, and a simulator left turned —
-      // by a session whose undo never arrived, or one an agent restart reset the memory of — would
-      // otherwise stream sideways under an upright frame, with every later press inverted. Queued with
-      // the rotations, so one still in flight from before a re-register lands first and is overridden.
-      // Best-effort: a failure leaves the simulator where it was, and the boot goes on.
-      await this.enqueueRotation(deviceId, async () => {
-        await this.simctl.rotate(deviceId, 'portrait')
-        state.orientation = 'portrait'
-      })
+      // **Where it is held, before the first frame says so** (#910). The orientation is the device's, shared with
+      // DeviceHub and every viewer, so it is read and reported as it is, and a reload or a second viewer joins it
+      // there rather than turning it under the first. It is stood up only when there is nothing to report — no
+      // reading and nothing remembered — and **for a run**: a flow replays from the same orientation every time,
+      // whatever a person left the device in (`runReset` is a run's boot; review finding). Queued with the
+      // rotations, so one still in flight lands first. A multi-panel device reads its own through its helper.
+      if (!this.multiPanelDevices.has(deviceId)) {
+        await this.enqueueRotation(deviceId, async () => {
+          if (runReset || !(await this.heldSingle(deviceId))) await this.standUp(deviceId)
+        })
+      }
       // Another await — a multi-second one — and `sendChromeData` below starts a helper process. A
       // shutdown or a newer boot arriving in this gap would otherwise get a helper installed for the
       // device it is taking down — and one that revives itself, so the stale reference outlives the
       // boot that returns just below.
       if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
       if (!(await this.sendChromeData(state, bootedDevice, seq))) { this.abandonBoot(state, seq, sessionId, requestId); return }
+      // **A session with no frame cannot be told the turn**: no `session:chrome` goes out, and its viewer draws
+      // the device upright, as one always started. So that device is stood up, the old guarantee for the one
+      // viewer that still relies on it (review finding).
+      if (!this.multiPanelDevices.has(deviceId) && !state.loadedChrome && this.physical.last(deviceId) !== 'portrait') {
+        await this.enqueueRotation(deviceId, async () => { await this.standUp(deviceId) })
+      }
+      // **A multi-panel device is usable only through its helper**, so the boot is not ready until the helper
+      // is, and a runtime that refuses it fails the boot with the reason. The device is shut down only if this
+      // boot brought it up: one that was already running (DeviceHub, another session) is left as it was found.
+      //
+      // No helper at all is a socket that closed before `sendChromeData` built the channel: the boot carries on
+      // as a single-panel one does, and the relay loss that follows retires it — not a refusal to shut down for.
+      const guest = this.multiPanelDevices.has(deviceId) ? this.guests.get(deviceId) : undefined
+      if (guest) {
+        let limit: ReturnType<typeof setTimeout> | undefined
+        const ready = await Promise.race([
+          guest.whenReady(),
+          new Promise<boolean>((resolve) => { limit = setTimeout(() => resolve(false), this.helperBootReadyMs) }),
+        ]).finally(() => clearTimeout(limit))
+        if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
+        if (!ready) {
+          const reason = guest.unavailableReason() ?? `the input helper was not ready within ${this.helperBootReadyMs / 1000}s`
+          this.stopGuest(deviceId)
+          if (cold) await this.simctl.shutdown(deviceId).catch(() => { /* reported below either way */ })
+          throw new PlatformError(`${bootedDevice.name} cannot be used on this Mac: ${reason}`)
+        }
+        // A run replays from the same orientation, as a single-panel device's does (the stand-up above); the Duo
+        // turns through its helper, so only once the helper is up.
+        // Re-described afterwards, as `input:rotate` does: the chrome sent while the helper came up carried the old
+        // turn. The panel poll the turn re-arms would correct it too, but up to its interval later.
+        // A newer boot can arrive while the turn waits in the queue: it neither turns for a boot already superseded
+        // nor goes on to open a stream over the newer one's.
+        if (runReset) {
+          await this.enqueueRotation(deviceId, async () => {
+            if (seq === state.bootSeq) await this.turnHeld(deviceId, undefined, 'portrait', () => seq !== state.bootSeq)
+          })
+          if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
+          this.applyLitPanel(deviceId)
+        }
+      }
 
+      // **`device:ready` means a client can act on the device**, so a single-panel device's touch helper — started
+      // by `sendChromeData` above — is waited for too, alongside opening the stream (#1114). The multi-panel case
+      // waited above, and fails the boot; this one does not (`TOUCH_READY_WAIT_MS`).
+      const touchReady = this.multiPanelDevices.has(deviceId) ? null : this.awaitTouchReady(state)
       const streamWs = await this.openStreamWs(state)
+      await touchReady
       if (seq !== state.bootSeq) {
         streamWs.close()
         this.abandonBoot(state, seq, sessionId, requestId)
@@ -940,11 +1283,14 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
       // every path precisely so that case reaches here. Requiring an off→on transition would leave
       // that device unowned and put the resolvers back to refusing between two live simulators.
       this.ownedDevices.add(deviceId)
-      this.sendMsg({ type: 'device:ready', sessionId, requestId, payload: { deviceId } })
+      this.sendMsg({ type: 'device:ready', sessionId, requestId, payload: { deviceId, cold, serviceTier: this.reportedTier(target), ...(runResetReport ? { runReset: runResetReport } : {}) } })
       // The unsolicited report the protocol names on `device:ready`. It follows the ready rather than
       // riding inside it: a tester whose device just came up can arm the toggle in the same breath, and
       // a boot that armed nothing still has to say so rather than leaving the control blank.
       void this.reportNetworkState(sessionId)
+      if (this.multiPanelDevices.has(deviceId)) void this.sendPostures(state)
+      // An automation client's first selector step would otherwise spend the runner's cold start inside its timeout.
+      if (automation) this.uiTreeReader.warm(deviceId)
 
       // Sync AppleKeyboards after ready — fire-and-forget so streaming isn't delayed.
       // hw=Automatic lets the hardware layout follow the active input source on LANG1/CapsLock.
@@ -985,24 +1331,37 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
 
   // ── Lean mode ──────────────────────────────────────────────────────────────
 
+  /** The tier a boot gets when it does not ask for one: Lean mode's setting. A person's boot is always this. */
+  private defaultTier(): ServiceTier {
+    return { name: this.lean ? 'lean' : 'stock', keep: [] }
+  }
+
+  /** What the device boots with now, for the relay: the marker's tier, or `unsupported` on a runtime that cannot take one. */
+  private reportedTier(device: Device): ServiceTier | 'unsupported' {
+    return leanSupported(device.osVersion) ? this.leanStore.currentTier(device.id) : 'unsupported'
+  }
+
   /**
    * Called only when the device is known to be shut down: `launchd_sim` reads the store when it
    * starts, and a write while it runs is not known to survive. So a device that was already up when
-   * asked for is booted as it is, and becomes lean from its next boot through tapflow.
+   * asked for is booted as it is, and takes the default tier from its next boot through tapflow —
+   * unless a run asked for a tier, which restarts it (`retier` in `handleDeviceBoot`).
    *
-   * **A failure here never stops the boot.** Lean mode is an optimisation and booting is the job.
+   * **Every boot sets an exact tier**, the asked-for one or the default. Adding to whatever the last boot left
+   * is how a device a run left slim reached a person still slim (L2 review R4-S1).
+   *
+   * **A failure here never stops the boot.** A tier is an optimisation and booting is the job.
    */
-  private prepareLean(device: Device): void {
+  private prepareTier(device: Device, requested: ServiceTier | undefined): void {
+    const tier = requested ?? this.defaultTier()
     try {
-      if (!this.lean) {
-        this.revertLean(device.id)
-      } else if (!leanSupported(device.osVersion)) {
-        logger.info(`Lean mode: not applied to ${device.name} (${device.osVersion ?? 'unknown runtime'}) — iOS 18.5 or later only`)
-      } else {
-        this.leanStore.apply(device.id, LEAN_LABELS)
+      if (!leanSupported(device.osVersion)) {
+        if (tier.name !== 'stock') logger.info(`Service tier: ${tier.name} not applied to ${device.name} (${device.osVersion ?? 'unknown runtime'}) — iOS 18.5 or later only`)
+        return
       }
+      this.leanStore.setTier(device.id, tier, labelsFor(tier))
     } catch (e) {
-      logger.warn(`Lean mode: could not update ${device.name}, booting it as it is:`, (e as Error).message)
+      logger.warn(`Service tier: could not set ${device.name} to ${tier.name}, booting it as it is:`, (e as Error).message)
     }
   }
 
@@ -1056,12 +1415,12 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
     state.captureStreamer = null // reader.cancel() kills the helper proc; drop the ref so a stale requestKeyframe() no-ops
     state.touchHelper?.stop()
     state.touchHelper = null
+    this.stopGuest(deviceId)
     state.booted = false
     state.streamWs?.close()
     state.streamWs = null
     this.lastBundleIds.delete(deviceId)
-    // Stop the tree runner only if it serves THIS device — shutting down one
-    // booted device must not kill another device's resident runner.
+    // Each device has its own tree runner; stop this one's, never another device's.
     this.uiTreeReader.stopIfDevice(deviceId)
 
     try {
@@ -1095,11 +1454,419 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
     }
   }
 
+  /**
+   * What `flow run` asks reset before a run, carried out on a booted device. Only the agent's report says it happened.
+   * It waits for the system services first: `Booted` shows before tccd and securityd serve, and not only on a boot this
+   * agent started — a device someone else just booted reads `booted` too. On a settled device the wait returns at once.
+   * The wait does not watch `isStale`; a shutdown meanwhile holds this boot's abandonment until its deadline.
+   */
+  private async resetForRun(deviceId: string, request: RunResetRequest, isStale: () => boolean): Promise<RunResetReport> {
+    // One budget for the wait and the steps: a device whose services never come up spends it waiting, and the steps
+    // that would have failed against it are reported failed instead of each running out its own timeout.
+    const deadline = Date.now() + RUN_RESET_BUDGET_MS
+    const stop = () => isStale() || Date.now() >= deadline
+    await this.simctl.waitForBootStatus(deviceId).catch((e: unknown) => logger.warn(`run reset: boot status unknown: ${firstLine(e)}`))
+    const steps: RunResetStep[] = []
+    if (request.uninstall.length > 0) {
+      steps.push({ item: 'app-uninstall', run: () => resetApps(request.uninstall, (id) => this.simctl.uninstallAppForReset(deviceId, id), stop) })
+    }
+    if (request.clear.length > 0) {
+      steps.push({ item: 'app-files', run: () => resetApps(request.clear, (id) => this.simctl.clearAppDataIfInstalled(deviceId, id), stop) })
+    }
+    steps.push(
+      { item: 'keychain', run: () => this.simctl.resetKeychain(deviceId) },
+      { item: 'privacy-services', run: () => this.simctl.resetPrivacy(deviceId) },
+      // Through the clipboard queue: a clipboard read in flight parks a sentinel on this pasteboard.
+      { item: 'pasteboard', run: () => this.clearPasteboardQueued(deviceId, stop) },
+      { item: 'location', run: () => this.simctl.clearLocation(deviceId) },
+    )
+    return runResetSteps(steps, isStale, (item, e) => logger.warn(`run reset: ${item} failed: ${firstLine(e)}`), deadline)
+  }
+
+  /**
+   * The pasteboard step of a run reset. The queue can be held by a clipboard operation already running, so the wait for
+   * it is bounded too; a clear that reaches the front after the step gave up does nothing, because by then the run may
+   * have put something of its own there.
+   */
+  private clearPasteboardQueued(deviceId: string, stop: () => boolean): Promise<void> {
+    let abandoned = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const queued = this.clipboardQueue(deviceId, async () => {
+      if (abandoned || stop()) throw new PlatformError('the clipboard was busy for the whole reset')
+      await this.simctl.setPasteboard(deviceId, '')
+    })
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => { abandoned = true; reject(new PlatformError('pasteboard clear timed out')) }, RUN_RESET_PASTEBOARD_TIMEOUT_MS)
+    })
+    queued.catch(() => {})
+    return Promise.race([queued, late]).finally(() => clearTimeout(timer))
+  }
+
+  /**
+   * Resolves when the device's input channel is ready, when it is stopped (a shutdown or a newer boot — the caller's
+   * seq check then abandons the boot), or after `touchReadyWaitMs`. Never rejects. Only the last is warned about: a
+   * stopped channel is not a helper that was slow, and saying so put a 5 s timeout that never happened beside every
+   * abandoned boot.
+   */
+  private async awaitTouchReady(state: DeviceState): Promise<void> {
+    const channel = state.touchHelper
+    if (!channel) return
+    let limit: ReturnType<typeof setTimeout> | undefined
+    const started = Date.now()
+    const outcome = await Promise.race([
+      channel.whenReady().then((ready) => (ready ? 'ready' as const : 'stopped' as const)),
+      new Promise<'timeout'>((resolve) => { limit = setTimeout(() => resolve('timeout'), this.touchReadyWaitMs) }),
+    ]).finally(() => clearTimeout(limit))
+    if (outcome === 'ready') logger.info(`touch input ready ${Date.now() - started}ms into the wait`)
+    else if (outcome === 'timeout') logger.warn(`touch input not ready within ${this.touchReadyWaitMs}ms; announcing the device anyway`)
+  }
+
   // Lazily set up the touch channel: a reconnect re-issues the session with touchHelper=null while the sim stays booted, so input self-heals without a fresh device:boot. Sync so a tap's start+end stay paired (async would drop touchEnd → stuck finger).
   private ensureTouchHelper(state: DeviceState): void {
     if (state.touchHelper) return
-    state.touchHelper = new TouchHelper(state.deviceId)
+    state.touchHelper = this.createInputChannel(state.deviceId)
     state.touchHelper.start()
+  }
+
+  /**
+   * **The one place a device's input path is chosen** (see `InputChannel`). A device with more than one
+   * integrated panel gets `FoldableInput` over its in-simulator helper; every other device gets the Indigo
+   * `TouchHelper` it always had. A multi-panel device is never given a `TouchHelper`: its writes would
+   * answer success and land on a dark panel or nowhere.
+   */
+  private createInputChannel(deviceId: string): InputChannel {
+    if (!this.multiPanelDevices.has(deviceId)) return new TouchHelper(deviceId)
+    this.ensureGuest(deviceId)
+    return new FoldableInput({
+      guest: () => this.guests.get(deviceId) ?? null,
+      litScreen: () => this.litScreen(deviceId),
+    })
+  }
+
+  private ensureGuest(deviceId: string): void {
+    if (this.guests.has(deviceId)) return
+    const guest = new GuestHelper(
+      deviceId,
+      async () => {
+        const screens = await this.simctl.integratedScreens(deviceId)
+        this.guestScreens.set(deviceId, new Map(screens.map((s) => [s.screenId, s])))
+        const typeId = this.deviceTypeIds.get(deviceId)
+        if (typeId) await this.typePanels.load(typeId)
+        return screens.map((s) => s.uuid)
+      },
+      this.guestHelperNative,
+      {
+        onUnavailable: (reason) => {
+          logger.error(`input for ${deviceId} is unavailable: ${reason}`)
+          // Hide the fold control everywhere, and in the relay's replay cache: a control left up would do nothing.
+          for (const state of this.deviceStates.values()) if (state.deviceId === deviceId) void this.sendPostures(state)
+        },
+        // Back after an outage (the respawn window cleared): show it again, from the device's real posture.
+        onAvailable: () => {
+          for (const state of this.deviceStates.values()) if (state.deviceId === deviceId) void this.sendPostures(state)
+        },
+      },
+    )
+    this.guests.set(deviceId, guest)
+    void guest.start()
+    this.startPanelPoll(deviceId)
+    // Which panel is lit decides where every touch goes and which panel is captured; until a reading arrives
+    // the channel says `starting`. The panels are known once the helper has read them (`whenReady`), and a
+    // stream that started before that captured the largest panel — dark while folded — so it is corrected here.
+    // The way it is held is read alongside, so the first frame a viewer gets after the helper is up is
+    // already turned rather than corrected a poll later.
+    void this.panelState.read(deviceId)
+    void this.physical.read(deviceId)
+    void guest.whenReady()
+      .then((ready) => (ready ? Promise.all([this.panelState.read(deviceId), this.physical.read(deviceId)]) : null))
+      .then(() => this.applyLitPanel(deviceId))
+  }
+
+  /** The lit panel of a multi-panel device, from the last devicectl reading and this boot's panels. */
+  private litPanel(deviceId: string): IntegratedScreen | null {
+    const lit = this.panelState.last(deviceId)?.lit
+    return lit ? this.guestScreens.get(deviceId)?.get(lit.displayId) ?? null : null
+  }
+
+  /**
+   * How far the viewer turns a multi-panel device (`ChromeData.streamRotation`): the way it is held, plus the
+   * lit panel's own native turn — the Duo's unfolded panel is drawn turned 270, so a device held upright
+   * shows it turned 90 (measured: portrait → rot90 … landscapeLeft → rot0). Undefined for a single-panel
+   * device, and until both the orientation and the lit panel have been read.
+   */
+  private chromeRotation(deviceId: string): ChromeData['streamRotation'] {
+    if (!this.multiPanelDevices.has(deviceId)) {
+      const single = this.physical.last(deviceId)
+      return single ? ORIENTATION_DEGREES[single] : undefined
+    }
+    const held = this.physical.last(deviceId)
+    const panel = this.litPanel(deviceId)
+    if (!held || !panel) return undefined
+    const typeId = this.deviceTypeIds.get(deviceId)
+    const native = typeId ? this.typePanels.nativeOrientation(typeId, panel.deviceName) : 0
+    return ((ORIENTATION_DEGREES[held] + 360 - native) % 360) as Rotation
+  }
+
+  /** The cached frame with this send's turn and scale — never written into the loader's shared object. */
+  private forViewer(chrome: ChromeData, streamRotation: ChromeData['streamRotation'], scaleBasis?: number): ChromeData {
+    if (streamRotation === undefined && scaleBasis === undefined) return chrome
+    return {
+      ...chrome,
+      ...(streamRotation === undefined ? {} : { streamRotation }),
+      ...(scaleBasis === undefined ? {} : { scaleBasis }),
+    }
+  }
+
+  /** The lit panel's frame for `DeviceChromeLoader`, or undefined for a single-panel device or an unknown panel. */
+  private chromePanel(deviceId: string): ChromePanel | undefined {
+    if (!this.multiPanelDevices.has(deviceId)) return undefined
+    const panel = this.litPanel(deviceId)
+    return panel ? panelFrame(panel) : undefined
+  }
+
+  /** Point every stream of this device at its lit panel, and give its viewers that panel's frame. */
+  private applyLitPanel(deviceId: string): void {
+    const panel = this.litPanel(deviceId)
+    if (!panel) return
+    for (const state of this.deviceStates.values()) {
+      if (state.deviceId === deviceId) state.captureStreamer?.selectPanel({ width: panel.width, height: panel.height })
+    }
+    void this.resendChrome(deviceId)
+  }
+
+  /**
+   * Load the lit panel's frame and send it as `session:chrome` to every session on this device whose frame
+   * it is not already. `session:chrome` is re-sendable by contract (protocol `InputPosture`), and the relay
+   * caches the last one for a re-joining viewer.
+   */
+  private async resendChrome(deviceId: string): Promise<void> {
+    const typeId = this.deviceTypeIds.get(deviceId)
+    const panel = this.chromePanel(deviceId)
+    if (!typeId || !panel) return
+    const [chrome, basis] = await Promise.all([this.chromeLoader.load(typeId, panel), this.typePanels.scaleBasis(typeId)])
+    const ws = this.ws
+    if (!chrome || ws?.readyState !== WebSocket.OPEN) return
+    for (const state of this.deviceStates.values()) {
+      // Only a session whose boot has finished loading its first frame: one still loading gets the lit panel's
+      // frame from the tail of `sendChromeData`, and sending it here first would be overwritten by the model's.
+      const rotation = this.chromeRotation(deviceId)
+      if (state.deviceId !== deviceId || !state.chromeSettled) continue
+      if (state.loadedChrome === chrome && state.sentRotation === rotation && state.sentBasis === basis) continue
+      state.loadedChrome = chrome
+      state.sentRotation = rotation
+      state.sentBasis = basis
+      this.sendOn(ws, { type: 'session:chrome', sessionId: state.sessionId, payload: this.forViewer(chrome, rotation, basis) })
+    }
+  }
+
+  /** The display UUID of the panel a multi-panel device is showing, or null if not known yet. */
+  private litScreen(deviceId: string): string | null {
+    return this.litPanel(deviceId)?.uuid ?? null
+  }
+
+  /**
+   * Follow a fold made outside tapflow (DeviceHub's picker) while a session is on the device: read the lit
+   * panel, re-point the capture and the frame, and report the posture if it moved. Skipped while tapflow's own
+   * fold is in flight, which reports for itself.
+   */
+  private startPanelPoll(deviceId: string): void {
+    if (this.panelPolls.has(deviceId)) return
+    this.panelActivity.set(deviceId, Date.now())
+    this.schedulePanelPoll(deviceId)
+  }
+
+  private schedulePanelPoll(deviceId: string): void {
+    const quiet = Date.now() - (this.panelActivity.get(deviceId) ?? 0) >= this.panelQuietMs
+    const timer = setTimeout(() => {
+      this.followPanel(deviceId)
+      // Stopped while it ran (`stopGuest`) is stopped for good.
+      if (this.panelPolls.get(deviceId) === timer) this.schedulePanelPoll(deviceId)
+    }, quiet ? this.panelIdlePollMs : this.panelPollMs)
+    timer.unref?.()
+    this.panelPolls.set(deviceId, timer)
+  }
+
+  /** The device's panel or orientation is moving, or about to: the poll goes back to its fast rate now, not
+   *  after the slow wait already scheduled. */
+  private panelMoved(deviceId: string): void {
+    if (!this.panelPolls.has(deviceId)) return
+    this.panelActivity.set(deviceId, Date.now())
+    clearTimeout(this.panelPolls.get(deviceId))
+    this.schedulePanelPoll(deviceId)
+  }
+
+  private followPanel(deviceId: string): void {
+    if (this.posturing.has(deviceId) || this.guests.get(deviceId)?.inputState() !== 'ready') return
+    if (![...this.deviceStates.values()].some((s) => s.deviceId === deviceId && s.booted)) return
+    const pose = () => `${this.panelState.last(deviceId)?.lit?.displayId}:${this.physical.last(deviceId)}`
+    const before = pose()
+    void Promise.all([this.panelState.read(deviceId), this.physical.read(deviceId)]).then(() => {
+      if (pose() !== before) this.panelMoved(deviceId)
+      // The panel it has settled on, not the one just read: one lit only for a moment is not followed.
+      const settled = this.panelState.last(deviceId)
+      if (!settled?.lit || this.posturing.has(deviceId)) return
+      // A new panel is read again once it has had time to hold, rather than at the next poll or two.
+      if (this.panelState.changing(deviceId) && !this.panelRechecks.has(deviceId)) {
+        const recheck = setTimeout(() => { this.panelRechecks.delete(deviceId); this.followPanel(deviceId) }, this.panelState.holdMs)
+        recheck.unref?.()
+        this.panelRechecks.set(deviceId, recheck)
+      }
+      this.applyLitPanel(deviceId)
+      const posture = this.postureOf(deviceId, settled)
+      if (posture !== this.reportedPosture.get(deviceId)) {
+        for (const state of this.deviceStates.values()) if (state.deviceId === deviceId) void this.sendPostures(state)
+      }
+    })
+  }
+
+  /** The device's teardown: shut down, erased, or the agent leaving. Not a relay reconnect — see `guests`. */
+  private stopGuest(deviceId: string): void {
+    clearTimeout(this.panelPolls.get(deviceId))
+    this.panelPolls.delete(deviceId)
+    this.panelActivity.delete(deviceId)
+    clearTimeout(this.panelRechecks.get(deviceId))
+    this.panelRechecks.delete(deviceId)
+    this.reportedPosture.delete(deviceId)
+    this.guests.get(deviceId)?.stop()
+    this.guests.delete(deviceId)
+    this.guestScreens.delete(deviceId)
+    this.panelState.forget(deviceId)
+    this.physical.forget(deviceId)
+  }
+
+  // ── PosturableAgent ────────────────────────────────────────────────────────
+  // A multi-panel device (iPhone Duo) folds through its in-simulator helper's hinge, and which panel is lit
+  // is read back from devicectl — never inferred from the angle sent.
+
+  async listPostures(deviceId: string): Promise<DevicePosture[]> {
+    // The list's length is the capability's real gate: a device that cannot fold, or whose helper is not up
+    // to fold it, answers none, and the viewer shows no control.
+    return this.multiPanelDevices.has(deviceId) && this.guests.get(deviceId)?.inputState() === 'ready' ? FOLDABLE_POSTURES : []
+  }
+
+  async getPosture(deviceId: string): Promise<DevicePosture | null> {
+    if ((await this.listPostures(deviceId)).length === 0) return null
+    const reading = (await this.panelState.read(deviceId)) ?? this.panelState.last(deviceId)
+    const id = reading ? this.postureOf(deviceId, reading) : null
+    return FOLDABLE_POSTURES.find((p) => p.id === id) ?? null
+  }
+
+  async setPosture(deviceId: string, postureId: string): Promise<void> {
+    if (!(await this.listPostures(deviceId)).some((p) => p.id === postureId)) {
+      throw new PlatformError(`Unknown posture "${postureId}" for ${deviceId}`)
+    }
+    const guest = this.guests.get(deviceId)!
+    this.panelMoved(deviceId)
+    const target = [...(this.guestScreens.get(deviceId)?.values() ?? [])]
+      .find((s) => s.deviceName === (postureId === 'closed' ? 'primary' : 'primary-1'))
+    if (!target) throw new PlatformError(`${deviceId} has no ${postureId === 'closed' ? 'cover' : 'unfolded'} panel`)
+    const from = POSTURE_DEGREES[(await this.getPosture(deviceId))?.id ?? (postureId === 'closed' ? 'open' : 'closed')]
+    // **The panel is the answer, not the helper's.** The sweep ending is not the panel changing — measured, the
+    // new panel lights 4–6 s after the command — and on a loaded Mac the helper's answer came after the panel
+    // had lit. So both are watched at once, and a lit panel is success however late the answer.
+    const swept = guest.hinge(from, POSTURE_DEGREES[postureId], 800)
+    const settled = await this.panelState.awaitLit(deviceId, (r) => r.lit?.displayId === target.screenId, this.foldSettleMs)
+    if (!settled) {
+      if (!(await swept)) throw new PlatformError('the hinge did not move')
+      throw new PlatformError(`the ${postureId === 'closed' ? 'cover' : 'unfolded panel'} did not light within ${this.foldSettleMs}ms`)
+    }
+    // Nothing is turned: a fold does not change the way the device is held (measured), so only the frame and
+    // the lit panel's native turn change — which is what DeviceHub shows.
+    this.applyLitPanel(deviceId)
+  }
+
+  /**
+   * Turn a multi-panel device the way it is held, through the helper (Purple and `devicectl orientation set`
+   * do nothing on the Duo — measured). From the orientation read back now, never one remembered: a quarter
+   * turn `direction`, or an older viewer's `target` — where either landscape meets landscape, so asking for
+   * it never flips one into the other, and portrait means upright. Then waits for devicectl to say so, which
+   * is what the re-sent chrome reports; a turn that does not land is logged and the chrome says where the
+   * device really is.
+   */
+  private async turnHeld(deviceId: string, direction?: 'clockwise' | 'counterclockwise', target?: 'portrait' | 'landscape', isStale?: () => boolean): Promise<void> {
+    const guest = this.guests.get(deviceId)
+    this.panelMoved(deviceId)
+    const held = (await this.physical.read(deviceId)) ?? this.physical.last(deviceId)
+    // The read takes a moment, and a caller whose boot was superseded in it must not turn the shared device.
+    if (isStale?.()) return
+    if (!guest || !held) { logger.warn(`rotate ${deviceId}: ${guest ? 'its orientation could not be read' : 'no helper'}, not turning`); return }
+    const landscape = held === 'landscapeLeft' || held === 'landscapeRight'
+    const want: DeviceOrientation | null = direction ? turned(held, direction)
+      : target === 'portrait' ? (held === 'portrait' ? null : 'portrait')
+      : target === 'landscape' ? (landscape ? null : 'landscapeRight')
+      : (landscape ? 'portrait' : 'landscapeRight')
+    if (!want) return
+    if (!(await guest.orient(ORIENT_LABELS[want]))) { logger.warn(`rotate ${deviceId}: the helper did not take ${want}`); return }
+    if (!(await this.physical.await(deviceId, (o) => o === want, ROTATE_SETTLE_MS))) {
+      logger.warn(`rotate ${deviceId}: asked for ${want}, still ${this.physical.last(deviceId) ?? 'unread'} after ${ROTATE_SETTLE_MS}ms`)
+    }
+  }
+
+  /**
+   * Where a single-panel device is held: read (devicectl on Xcode 27, the guest helper before — see
+   * `defaultPhysicalOrientationNative`), else the last known — the last reading, or what tapflow last set on a
+   * host where neither source answers. Read every time, never marked unreadable: one failure right after a
+   * boot would otherwise have left the device on memory for the life of the agent (review finding).
+   */
+  private async heldSingle(deviceId: string): Promise<DeviceOrientation | null> {
+    return (await this.physical.read(deviceId)) ?? this.physical.last(deviceId)
+  }
+
+  /** Turn a device nobody can say the orientation of upright, so there is one to turn from. */
+  private async standUp(deviceId: string): Promise<DeviceOrientation> {
+    await this.simctl.rotate(deviceId, PURPLE_ARGS.portrait)
+    this.physical.note(deviceId, 'portrait')
+    return 'portrait'
+  }
+
+  /**
+   * Turn a single-panel device, through Purple: a quarter turn `direction` from where it is held, or an older
+   * viewer's `target`. **That viewer draws landscape as 270**, so `landscape` means exactly `landscapeLeft` —
+   * the other landscape would show it upside down — and is met only there; `portrait` means upright. A device
+   * whose orientation cannot be read or remembered (an agent restarted under it) is stood up first.
+   */
+  private async turnSingle(deviceId: string, direction?: 'clockwise' | 'counterclockwise', target?: 'portrait' | 'landscape'): Promise<void> {
+    const held = (await this.heldSingle(deviceId)) ?? (await this.standUp(deviceId))
+    const want: DeviceOrientation | null = direction ? turned(held, direction)
+      : target === 'portrait' ? (held === 'portrait' ? null : 'portrait')
+      : target === 'landscape' ? (held === 'landscapeLeft' ? null : 'landscapeLeft')
+      : (held === 'portrait' ? 'landscapeLeft' : 'portrait')
+    if (!want) return
+    await this.simctl.rotate(deviceId, PURPLE_ARGS[want])
+    // Read back once; a host that cannot read at all remembers what it set instead of waiting out the settle.
+    const back = await this.physical.read(deviceId)
+    if (!back) { this.physical.note(deviceId, want); return }
+    if (back !== want && !(await this.physical.await(deviceId, (o) => o === want, ROTATE_SETTLE_MS))) {
+      logger.warn(`rotate ${deviceId}: asked for ${want}, still ${this.physical.last(deviceId) ?? 'unread'} after ${ROTATE_SETTLE_MS}ms`)
+    }
+  }
+
+  /** Re-send the frame each session on this device already has, with the turn it is held at now. */
+  private resendTurn(deviceId: string): void {
+    const ws = this.ws
+    if (ws?.readyState !== WebSocket.OPEN) return
+    const rotation = this.chromeRotation(deviceId)
+    for (const state of this.deviceStates.values()) {
+      // Not to a session whose boot is still running: its frame is the last boot's, and that boot sends its own.
+      if (state.deviceId !== deviceId || !state.loadedChrome || state.bootsInFlight.size > 0 || state.sentRotation === rotation) continue
+      state.sentRotation = rotation
+      this.sendOn(ws, { type: 'session:chrome', sessionId: state.sessionId, payload: this.forViewer(state.loadedChrome, rotation, state.sentBasis) })
+    }
+  }
+
+  /** `closed` while the cover is lit, `open` while the unfolded panel is. */
+  private postureOf(deviceId: string, reading: PanelReading): string | null {
+    const lit = reading.lit && this.guestScreens.get(deviceId)?.get(reading.lit.displayId)
+    if (!lit) return null
+    return lit.deviceName === 'primary' ? 'closed' : 'open'
+  }
+
+  /** Tell the viewer which postures exist and which one the device is in — read from the device, so a fold
+   *  made outside tapflow shows too. Sent at boot, after a change (failed or not), and on the helper dying. */
+  private async sendPostures(state: DeviceState): Promise<void> {
+    const [postures, current] = await Promise.all([this.listPostures(state.deviceId), this.getPosture(state.deviceId)])
+    this.reportedPosture.set(state.deviceId, current?.id ?? null)
+    this.sendMsg({ type: 'device:postures', sessionId: state.sessionId, payload: { postures, currentId: current?.id ?? null } })
   }
 
   // Clipboard work parks a sentinel on the device while it waits, so two operations on the same
@@ -1172,7 +1939,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
    * Safe to read at the ack site rather than inside the write, because iOS writes are synchronous —
    * but only for the question readiness answers. That is why ownership is asked separately.
    */
-  private refusalReason(helper: TouchHelper | null, kind: 'continuation' | 'standalone'): InputErrorReason {
+  private refusalReason(helper: InputChannel | null, kind: 'continuation' | 'standalone'): InputErrorReason {
     const state = helper?.inputState() ?? 'unavailable'
     // No channel at all dominates: the caller must reconnect, and telling it to re-open a gesture
     // would send it round a loop that cannot succeed.
@@ -1229,9 +1996,10 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
   private handleRelayMessage(msg: { type: string; sessionId: string; requestId?: string; payload?: unknown }): void {
     switch (msg.type) {
       case 'device:boot': {
-        const { deviceId, resetMode, acceptH264, secureContext, external } = msg.payload as { deviceId: string; resetMode?: string; acceptH264?: boolean; secureContext?: boolean; external?: boolean }
+        // `external` and `automation` are added by the relay, never by the browser (see `DeviceBoot`).
+        const { deviceId, resetMode, acceptH264, secureContext, external, automation, serviceTier, runReset } = msg.payload as { deviceId: string; resetMode?: string; acceptH264?: boolean; secureContext?: boolean; external?: boolean; automation?: boolean; serviceTier?: ServiceTier; runReset?: RunResetRequest }
         const sessionId = msg.sessionId
-        this.handleDeviceBoot(sessionId, deviceId, resetMode === 'full-erase', acceptH264 === true, { secureContext: !!secureContext, external: !!external }, msg.requestId)
+        this.handleDeviceBoot(sessionId, deviceId, resetMode === 'full-erase', acceptH264 === true, { secureContext: !!secureContext, external: !!external }, msg.requestId, automation === true, serviceTier, runReset)
           .catch((e) => logger.error('handleDeviceBoot failed:', e))
         break
       }
@@ -1270,7 +2038,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
         break
       }
       case 'app:launch': {
-        const { bundleId } = msg.payload as { bundleId: string }
+        const { bundleId, arguments: args, env } = msg.payload as AppLaunchToAgent['payload']
         const sessionId = msg.sessionId
         const { requestId } = msg
         if (typeof requestId !== 'string' || requestId === '') {
@@ -1285,12 +2053,20 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
           respond({ type: 'app:launch-error', message: 'No booted device' })
           break
         }
+        // Checked again here rather than trusted: the relay checks with the same function, but an agent is the last
+        // door before a command line, and a relay of another version may check less.
+        const problem = launchOptionsProblem({ arguments: args, env })
+        if (problem) {
+          respond({ type: 'app:launch-error', message: problem })
+          break
+        }
+        const options = compactLaunchOptions({ arguments: args, env })
         // The target is named BEFORE the launch, and the order is the whole point: dyld reads the
         // environment when the process starts, so naming it afterwards arms the next launch and leaves
         // this one unhooked while `available` would still say true.
         this.network.target(launchState.deviceId, bundleId)
           .catch((e: unknown) => logger.warn('could not name the network target:', (e as Error).message))
-          .then(() => this.simctl.launchApp(launchState.deviceId, bundleId))
+          .then(() => this.simctl.launchApp(launchState.deviceId, bundleId, options))
           .then((pid) => {
             // **After the launch, with the pid it returned.** The network control measures how long a
             // started process has gone without reporting its hooks; opening that window before
@@ -1301,7 +2077,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
             this.lastBundleIds.set(launchState.deviceId, bundleId)
             // Audio: the whole-sim tap's poll picks up the launched app process within one interval;
             // no per-launch helper needed.
-            respond({ type: 'app:launch-done' })
+            respond(options ? { type: 'app:launch-done', applied: appliedKeys(options) } : { type: 'app:launch-done' })
           })
           .catch((e: unknown) => {
             // The toast gets the reason alone; the full simctl output stays in this log.
@@ -1333,8 +2109,17 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
         // The helper's answer, not its existence: a helper whose process has died reports every
         // write as dropped, and that is what the caller needs to hear (#482).
         const helper = state.touchHelper
-        // terminal of a tap/swipe → ack the gesture
-        void this.ackInput(state, helper?.touchEnd() ? 'delivered' : this.refusalReason(helper, 'continuation'), requestId)
+        // terminal of a tap/swipe → ack the gesture, once the up is written (it may wait for the
+        // touch's minimum contact). The refusal is read then too, from the helper the state holds *then*:
+        // one replaced during the wait (a chrome reload, a reboot) is up and owns nothing, which is
+        // `no-gesture`, where the stopped one it replaced would say the channel is gone.
+        void (helper ? helper.touchEndAfterMinContact() : Promise.resolve(false))
+          .then((sent) => this.ackInput(state, sent ? 'delivered' : this.refusalReason(state.touchHelper, 'continuation'), requestId))
+        break
+      }
+      // A client leaving mid-gesture (#1115). No ack: the client is leaving, and the end it sends next is answered.
+      case 'input:touch:cancel': {
+        this.deviceStates.get(msg.sessionId)?.touchHelper?.touchCancel()
         break
       }
       case 'input:pinch:start': {
@@ -1368,15 +2153,35 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
         // dashboard's. The memory is read when the step runs, not when it was queued, and written only
         // once the simulator took it: a step queued behind another toggles from what that one applied.
         const sessionId = msg.sessionId
-        const target = (msg.payload as { orientation?: 'portrait' | 'landscape' } | undefined)?.orientation
+        const payload = msg.payload as { orientation?: 'portrait' | 'landscape'; direction?: 'clockwise' | 'counterclockwise' } | undefined
+        const target = payload?.orientation
         void this.enqueueRotation(state.deviceId, async () => {
           const live = this.deviceStates.get(sessionId) ?? state
-          const next = target
-            ? (target === 'landscape' ? 'landscapeRight' : 'portrait')
-            : (live.orientation === 'portrait' ? 'landscapeRight' : 'portrait')
-          await this.simctl.rotate(live.deviceId, next)
-          live.orientation = next
+          if (this.multiPanelDevices.has(live.deviceId)) {
+            await this.turnHeld(live.deviceId, payload?.direction, target)
+            this.applyLitPanel(live.deviceId)
+            return
+          }
+          await this.turnSingle(live.deviceId, payload?.direction, target)
+          this.resendTurn(live.deviceId)
         })
+        break
+      }
+      case 'input:posture': {
+        const state = this.deviceStates.get(msg.sessionId)
+        if (!state) break
+        const { postureId } = msg.payload as { postureId: string }
+        // No ack by declaration (like `input:rotate`): a fold that fails is reported by the posture list that
+        // follows saying where the device really is. One at a time per device, like Android's.
+        if (this.posturing.has(state.deviceId)) {
+          logger.info(`posture ${postureId}: a change is already in flight, ignoring`)
+          break
+        }
+        this.posturing.add(state.deviceId)
+        void this.setPosture(state.deviceId, postureId)
+          .catch((e: unknown) => logger.warn(`setPosture(${postureId}): ${(e as Error).message}`))
+          .then(() => this.sendPostures(state))
+          .finally(() => this.posturing.delete(state.deviceId))
         break
       }
       case 'stream:request-idr': {
@@ -1848,8 +2653,10 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
           this.sendMsg({ type: 'ui:tree:error', sessionId, requestId, message: 'No booted device' })
           break
         }
-        this.readUITree(state)
-          .then((elements) => this.sendMsg({ type: 'ui:tree:response', sessionId, requestId, elements }))
+        this.readUITreeWithTurn(state)
+          .then(({ elements, interfaceTurn }) => this.sendMsg({
+            type: 'ui:tree:response', sessionId, requestId, elements, ...(interfaceTurn !== undefined ? { interfaceTurn } : {}),
+          }))
           .catch((e: unknown) => {
             const message = e instanceof Error ? e.message : String(e)
             this.sendMsg({ type: 'ui:tree:error', sessionId, requestId, message })
@@ -1863,11 +2670,21 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
   // via app:launch), reading its tree from inside the simulator — no Simulator.app
   // window required.
   private async readUITree(state: DeviceState): Promise<UIElement[]> {
+    return (await this.readUITreeWithTurn(state)).elements
+  }
+
+  /**
+   * The tree and the turn of the app it was read from — what a client turns a frame by before it touches. Not for a
+   * multi-panel device: its panels are drawn with their own turn and touched by another path, and turning a point by
+   * the app's turn there is unmeasured (#1116), so it gets the absent value every client already handles.
+   */
+  private async readUITreeWithTurn(state: DeviceState): Promise<{ elements: UIElement[]; interfaceTurn?: 0 | 90 | 180 | 270 }> {
     const bundleId = this.lastBundleIds.get(state.deviceId)
     if (!bundleId) {
       throw new PlatformError('no app launched — launch an app before querying the UI tree')
     }
-    return this.uiTreeReader.read(state.deviceId, bundleId)
+    const read = await this.uiTreeReader.readWithTurn(state.deviceId, bundleId)
+    return this.multiPanelDevices.has(state.deviceId) ? { elements: read.elements } : read
   }
 
   /**
@@ -2089,8 +2906,10 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
     return this.network.state(await this.soleLiveDeviceId())
   }
 
-  async launchApp(bundleId: string): Promise<void> {
-    await this.simctl.launchApp(await this.soleLiveDeviceId(), bundleId)
+  async launchApp(bundleId: string, options?: LaunchOptions): Promise<void> {
+    const problem = launchOptionsProblem(options ?? {})
+    if (problem) throw new ValidationError(problem)
+    await this.simctl.launchApp(await this.soleLiveDeviceId(), bundleId, compactLaunchOptions(options))
   }
 
   /** The one booted session, or undefined when there is no unambiguous answer. Callers that can
@@ -2208,18 +3027,30 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
     const seq = state.bootSeq
     const streamer = new AudioCaptureStreamer()
     streamer.listen()
-      .then((port) => {
+      .then(async (port) => {
         // A reboot/shutdown/disconnect may have superseded this boot while listen() was binding —
         // discard so we don't leave an orphan helper/poll/server behind the current lifecycle.
         if (seq !== state.bootSeq || streamWs.readyState !== WebSocket.OPEN) { streamer.stop(); return }
         state.audioStreamer = streamer
         state.audioPort = port
-        state.audioVolume = readSimVolume(udid)
+        // Read before launching, so the first frames carry the sim's volume rather than full.
+        const [pids, volume] = await Promise.all([enumerateSimPids(udid), readSimVolume(udid)])
+        // A stop or reboot while reading retired this capture: `stopAudioCapture` already stopped `streamer`,
+        // and launching the helper now would tap a device nobody is streaming.
+        if (state.audioStreamer !== streamer) return
+        // Only the control socket's close tears audio down; a stream socket that closed while reading would
+        // leave a helper and a poll running for nothing until the next reboot.
+        if (streamWs.readyState !== WebSocket.OPEN) { this.stopAudioCapture(state); return }
+        state.audioVolume = volume
         void this.pumpAudio(streamWs, streamer.frames(), state)
-        this.launchWholeSimTap(state, udid)
+        this.launchWholeSimTap(state, pids)
+        // Started after the launch, so the first poll never races the launch's own pid set. One poll at a
+        // time: `ps` is bounded by its timeout, and a slow one is not stacked by the next tick.
+        let polling = false
         state.audioPoll = setInterval(() => {
-          this.refreshAudioPids(state, udid)
-          state.audioVolume = readSimVolume(udid) // track live sim-volume changes
+          if (polling) return
+          polling = true
+          void this.refreshAudio(state, udid, streamer).finally(() => { polling = false })
         }, AUDIO_POLL_MS)
       })
       .catch((e) => logger.warn(`audio capture server failed to start: ${e instanceof Error ? e.message : String(e)}`))
@@ -2227,9 +3058,8 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
 
   // Launch the tap helper for the simulator's whole process tree. Swallows errors — audio must never
   // break the launch/video path (e.g. helper build fails, or the user hasn't granted the audio
-  // permission). The helper holds the socket open; refreshAudioPids() pushes later updates to it.
-  private launchWholeSimTap(state: DeviceState, udid: string): void {
-    const pids = enumerateSimPids(udid)
+  // permission). The helper holds the socket open; refreshAudio() pushes later updates to it.
+  private launchWholeSimTap(state: DeviceState, pids: number[]): void {
     if (!pids.length) { logger.warn('no simulator processes to tap (audio idle until first poll)'); return }
     state.audioPids = new Set(pids)
     try {
@@ -2243,15 +3073,18 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
   // freshly spawned WebKit WebContent), push the updated set so the helper rebuilds its tap. Dead pids
   // need no rebuild — they resolve to no audio object, so the helper just stops mixing them; we still
   // refresh the baseline so a later reappearance is detected. Rebuilding only on additions keeps
-  // short-lived daemon churn from causing constant tap teardown (audio glitches).
-  private refreshAudioPids(state: DeviceState, udid: string): void {
-    if (!state.audioStreamer) return
-    const pids = enumerateSimPids(udid)
+  // short-lived daemon churn from causing constant tap teardown (audio glitches). Also tracks live sim-volume
+  // changes. Both reads are asynchronous, so the capture may have been retired by the time they land; `streamer`
+  // is the capture this poll belongs to.
+  private async refreshAudio(state: DeviceState, udid: string, streamer: AudioCaptureStreamer): Promise<void> {
+    const [pids, volume] = await Promise.all([enumerateSimPids(udid), readSimVolume(udid)])
+    if (state.audioStreamer !== streamer) return
+    state.audioVolume = volume
     if (!pids.length) return
     const prev = state.audioPids
     const hasNew = !prev || pids.some((p) => !prev.has(p))
     state.audioPids = new Set(pids)
-    if (hasNew) state.audioStreamer.updatePids(pids)
+    if (hasNew) streamer.updatePids(pids)
   }
 
   // Forward captured PCM to the relay on the shared stream socket via the yielding sender (audio must
@@ -2292,10 +3125,9 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability {
     first?.touchHelper?.touchMove(x, y)
     return Promise.resolve()
   }
-  touchEnd(): Promise<void> {
+  async touchEnd(): Promise<void> {
     const first = this.liveDeviceState()
-    first?.touchHelper?.touchEnd()
-    return Promise.resolve()
+    await first?.touchHelper?.touchEndAfterMinContact()
   }
 
   async openUrl(url: string): Promise<void> {

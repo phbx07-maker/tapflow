@@ -13,7 +13,12 @@
     },
     "appId": {
       "type": "string",
-      "description": "Bundle id / application id of the app under test. Required for the bare clearState step."
+      "description": "Bundle id / application id of the app under test. Required for the bare clearState step. When a run names a build, a flow whose appId differs from the build's is skipped."
+    },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "pattern": "^[^,]*[^,\\s][^,]*$" },
+      "description": "Labels for choosing flows with --include-tags / --exclude-tags. No commas."
     },
     "steps": {
       "type": "array",
@@ -62,6 +67,39 @@
           "maxProperties": 1,
           "properties": {
             "clearState": { "type": "string", "minLength": 1, "description": "Reset the app data of this bundle id." },
+            "launchApp": {
+              "description": "Launch the build under test with launch arguments, and on iOS environment variables. A running app is restarted so it reads them.",
+              "oneOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "arguments": {
+                      "type": "object",
+                      "description": "iOS: passed as -key value (read with UserDefaults). Android: intent extras typed by value (read with getIntent().getExtras()). Quote a number to pass it as a string.",
+                      "maxProperties": 32,
+                      "propertyNames": { "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$" },
+                      "additionalProperties": {
+                        "oneOf": [
+                          { "type": "string" },
+                          { "type": "boolean" },
+                          { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991 },
+                          { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^([^,]*[^,\\\\])?$" } }
+                        ]
+                      }
+                    },
+                    "env": {
+                      "type": "object",
+                      "description": "iOS only: environment variables for the app's process. Refused on Android.",
+                      "maxProperties": 32,
+                      "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$" },
+                      "additionalProperties": { "type": "string" }
+                    }
+                  }
+                }
+              ]
+            },
             "tapOn": { "$ref": "#/definitions/selector" },
             "inputText": { "type": "string", "description": "Type into the focused input." },
             "pressKey": { "type": "string", "minLength": 1, "description": "KeyboardEvent.code name: Enter, Backspace, Escape, Tab, ArrowDown, …" },
@@ -78,7 +116,46 @@
               }
             },
             "assertVisible": { "$ref": "#/definitions/selector" },
-            "assertNotVisible": { "$ref": "#/definitions/selector" }
+            "assertNotVisible": { "$ref": "#/definitions/selector" },
+            "pressButton": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Press a hardware button: home on both platforms; lock, power, volume_up, volume_down where the device has them; back, recent_apps on Android. A flow pressing a button the device lacks fails before it runs."
+            },
+            "longPressOn": {
+              "description": "Press and hold the element a selector names. A bare selector holds for 1000ms; to change the time, put the selector under \"on\".",
+              "oneOf": [
+                { "$ref": "#/definitions/selector" },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["on"],
+                  "properties": {
+                    "on": { "$ref": "#/definitions/selector" },
+                    "durationMs": { "type": "number", "exclusiveMinimum": 0, "maximum": 60000, "default": 1000 }
+                  }
+                }
+              ]
+            },
+            "setOrientation": {
+              "enum": ["portrait", "landscape"],
+              "description": "Turn the device and wait until it reports the new orientation. Points in later steps are placed in the app as it is drawn."
+            },
+            "setPosture": {
+              "enum": ["folded", "unfolded"],
+              "description": "Fold or unfold a foldable and wait until it reports the posture. A device that does not fold fails the step as the environment's."
+            },
+            "pinch": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["on", "scale"],
+              "description": "Two fingers about the center of an element or a point: scale above 1 spreads them (zoom in), below 1 closes them.",
+              "properties": {
+                "on": { "oneOf": [{ "$ref": "#/definitions/selector" }, { "$ref": "#/definitions/point" }] },
+                "scale": { "type": "number", "minimum": 0.1, "maximum": 10, "not": { "const": 1 } },
+                "durationMs": { "type": "number", "exclusiveMinimum": 0, "maximum": 60000, "default": 500 }
+              }
+            }
           }
         }
       ]

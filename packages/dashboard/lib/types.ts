@@ -7,13 +7,13 @@ import type { VideoSummary } from './runVideo'
 import type {
   AgentResources, AndroidButton, ChromeButton, ChromeData, ChromeRect,
   AndroidChrome, BrowserInbound, ChromePayload, DeviceDetails, DevicePosture, DeviceSummary,
-  PosturesPayload, SessionInfo,
+  PosturesPayload, RunResetReport, ServiceTier, SessionInfo,
 } from '@tapflowio/protocol'
 
 export type {
   AgentResources, AndroidButton, ChromeButton, ChromeData, ChromeRect,
   AndroidChrome, BrowserInbound, ChromePayload, DeviceDetails, DeviceSummary, SessionInfo,
-  DevicePosture, PosturesPayload,
+  DevicePosture, PosturesPayload, ServiceTier,
 }
 
 export interface Comment {
@@ -44,7 +44,12 @@ export interface Recording {
 export interface App {
   id: number
   name: string
-  bundle_id_key: string
+  /** Null for an app a merge left with builds but no ID (#1086). */
+  bundle_id_key: string | null
+  /** The app's bundle ID on each platform, null where it has none (#1086). */
+  bundle_ids: { ios: string | null; android: string | null }
+  /** The platforms the app has builds on — a platform can have builds and no ID. */
+  build_platforms: Array<'ios' | 'android'>
   platform: 'ios' | 'android' | 'both'
   latest_build_id: number | null
   version_name: string | null
@@ -60,6 +65,9 @@ export interface Build {
   version_name: string | null
   build_number: string | null
   version_label: string | null
+  /** What the build file says (#1084). `version_name` and `build_number` above are the values in use, which a person
+   *  may have set; where they differ from these, the build is marked overridden. */
+  binary: { version_name: string | null; build_number: string | null }
   status_label: 'Backlog' | 'In Progress' | 'Done' | 'Rejected' | null
   platform: 'ios' | 'android'
   bundle_id: string | null
@@ -134,6 +142,11 @@ export interface RunSummary {
   exitCode: number | null
   isCi: boolean
   ci: { provider: string | null; branch: string | null; commit: string | null; jobUrl: string | null } | null
+  /** The services the run asked its device to boot with; null when it asked for none (the agent's own setting). */
+  serviceTier: ServiceTier | null
+  /** What the run's device was reset of before it ran; null for a run from a runner that predates resets. A
+   *  requested reset with no report is one nobody confirmed; without `booted` the run never reached a device. `cold: false` means the device was already up. */
+  deviceReset: { requested: boolean; booted?: true; cold?: boolean; report?: RunResetReport; devices?: RunDevice[] } | null
   build: RunBuild | null
   createdBy: string | null
   flowsTotal: number
@@ -141,10 +154,21 @@ export interface RunSummary {
   finishedAt: string | null
 }
 
+/** A device the run booted, from a runner that names its sessions. The fields beside `devices` are the first one's. */
+export interface RunDevice {
+  sessionId: string
+  deviceId?: string
+  deviceName?: string
+  cold?: boolean
+  report?: RunResetReport
+}
+
 /** A row of `GET /api/v1/runs`. */
 export interface RunListItem extends RunSummary {
   flowsPassed: number
   flowsFailed: number
+  /** Flows the runner chose not to replay. */
+  flowsSkipped: number
 }
 
 export interface RunStep {
@@ -153,11 +177,34 @@ export interface RunStep {
   status: 'passed' | 'failed' | 'skipped'
   durationMs: number
   message?: string
+  /** A failed `tapOn`'s lines to try instead, each tapping one element on the screen it failed on (B2). */
+  suggestions?: { yaml: string; element: { role: string; label: string; identifier?: string } }[]
 }
 
-/** A flow of a run: reported, or still to come (`running` / `pending`), or never reached (`not-run`). */
+/**
+ * A flow of a run: reported, or still to come (`running` / `pending`), or never reached (`not-run`), or one the runner
+ * chose not to replay (`skipped`): another app's flow, or one the tag filters left out.
+ */
 export type RunFlow =
-  | { idx: number; name: string; file: string | null; status: 'running' | 'pending' | 'not-run'; video?: VideoSummary | null }
+  | {
+      idx: number
+      name: string
+      file: string | null
+      status: 'running' | 'pending' | 'not-run'
+      /** The device a running flow is on, when the runner said so as it started it. */
+      device?: { id: string | null; name: string | null; sessionId: string }
+      video?: VideoSummary | null
+    }
+  | {
+      idx: number
+      name: string
+      file: string | null
+      status: 'skipped'
+      skipReason: 'app-mismatch' | 'tag-filter'
+      /** Why, in words: "flow is for com.a, build 7 is com.b", "not tagged smoke". */
+      failureMessage: string | null
+      video?: VideoSummary | null
+    }
   | {
       idx: number
       name: string
@@ -173,8 +220,10 @@ export type RunFlow =
       video?: VideoSummary | null
     }
 
-/** `GET /api/v1/runs/:id`. `watchSessionId` is the session the runner holds now, while it runs. */
+/** `GET /api/v1/runs/:id`. `watchSessionId` is the session the runner holds now, while it runs; `watchSessionIds`
+ *  is every one it holds, one per device of a parallel run, and absent from a relay older than those. */
 export interface RunDetail extends RunSummary {
   flows: RunFlow[]
   watchSessionId: string | null
+  watchSessionIds?: string[]
 }

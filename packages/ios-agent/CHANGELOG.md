@@ -1,5 +1,126 @@
 # @tapflowio/ios-agent
 
+## 0.32.0
+
+### Minor Changes
+
+- 78a6545: The QA session device list follows the Mac without an agent restart: agents re-read their simulators and emulators every 30 s and send the list when it changed (`agent:devices`, to a relay that announces `'device-updates'` on `agent:registered`). The list is grouped by OS version with each person's favourites on top, and an Admin can rename or hide devices for the team (`PUT /api/v1/device-prefs`, `PUT`/`DELETE /api/v1/device-favourites`, migration 021). Hidden and renamed devices stay listed under their own names for MCP clients and runs. An Android emulator that is not running reports the version of its system image.
+
+### Patch Changes
+
+- Updated dependencies [78a6545]
+- Updated dependencies [f967adf]
+- Updated dependencies [66fa54f]
+  - @tapflowio/protocol@0.32.0
+  - @tapflowio/agent-core@0.32.0
+  - @tapflowio/audiotap-helper@0.3.17
+
+## 0.31.0
+
+### Minor Changes
+
+- b52e7c7: Every iOS simulator now turns the way it is held, as the iPhone Duo does. The agent reports `streamRotation` for single-panel iPhones and iPads too, and turns them a quarter at a time on `input:rotate`'s `direction`, through Purple. It reads the orientation when a session starts and before each turn — with `devicectl device orientation get` on an Xcode 27 host, and on an older one, whose devicectl does not see simulators, inside the simulator through the guest helper (`guest-helper --orientation`, renamed from `duo-helper`) — and never resets it, so a reload or a second viewer no longer turns the device under the first. A run's boot still stands the device upright, so a flow replays from the same orientation. An older viewer's `landscape` target still means the landscape it draws.
+- 990b959: The iOS agent drives the iPhone Duo simulator (Xcode 27.1). It captures whichever panel is lit and sends that panel's frame, and taps, gestures, typing and the hardware buttons reach the lit panel. It folds and unfolds the device through the posture capability Android foldables already use, and follows a fold or turn made in Xcode's DeviceHub. Input goes through a helper the agent runs inside the simulator (`guest-helper`, Apple silicon). An install without the helper or without `devicectl` leaves the iPhone Duo out of the device list, and a runtime that refuses the helper, or a helper not ready within 60 s, fails the boot with the reason. While a session is open the agent reads the device's panel and orientation every 2 s, slowing to every 6 s once nothing has moved for 30 s.
+
+  `ChromeData` gains `streamRotation` (the device's physical orientation, in quarter turns clockwise), `scaleBasis` and `screenCornerRadii`, and `input:rotate` can carry `direction` instead of `orientation`. All are optional. `scaleBasis` and `screenCornerRadii` are sent only for the iPhone Duo; `streamRotation` and `direction` apply to every iOS simulator.
+
+  A button on the top edge of a device frame is now placed by the rule that matches DeviceHub on the Duo. The only single-panel frame with one is the iPad mini's (6th generation and A17 Pro), whose volume buttons move 5 pt along the top edge, the drawn button, its pressed image and where it can be clicked together.
+
+### Patch Changes
+
+- 3f53fb4: An Android emulator streaming over gRPC now turns the way it is held, as iOS simulators do. The agent reports `AndroidChrome.bodyRotation` — how far the emulator's body is turned clockwise — and turns the body a quarter at a time on `input:rotate { direction }` with `adb emu rotate`, from a fresh accelerometer reading on the emulator console. It no longer writes `wm user-rotation lock`: the lock earlier versions set is freed once per AVD (a marker file beside the AVD), and a lock set after that is left alone. A boot that starts the emulator, and a flow run, stand the body upright; any other session joins it where it is held. `AndroidChrome.streamRotation` keeps its meaning, and a touch still means the screen Android draws, so MCP, flows and older dashboards are unaffected. `input:touch:start`/`move` and `input:pinch:start`/`move` take an optional `space: 'frame'`, which says the point is on the video frame as it arrives; the agent turns it by that frame's own orientation, so a viewer drawing the body can send a touch the moment a turn lands instead of waiting for the chrome to catch up. A `direction` never answers with a rotation lock, even while the gRPC stream restarts, and a lock tapflow writes on an emulator without gRPC is freed again by its next gRPC session.
+
+  A flow run also stands an iPhone Duo upright, through its helper.
+
+- f711ddf: The iOS screen-capture helper copies each frame on the GPU (Metal) instead of with a CPU memcpy, keeping the tear guard: the copy is bracketed by the surface's seed and waited for before the seed is read again. Measured while a video played, the helper went from ~7% to ~4% of a core, with the simulator's processes and WindowServer unchanged. A surface the GPU cannot take (not 32-bit BGRA, or a row stride Metal cannot wrap) is copied on the CPU as before.
+- fb9850c: The iOS screen-capture helper uses less CPU while the screen moves. It looked up the simulator's framebuffer surface on every frame the simulator drew, 60 times a second or more, for a surface that does not change; it now looks it up when the simulator reports its surfaces changed, when a panel is selected, and once a second as a fallback. The helper is also compiled with optimisation.
+- Updated dependencies [3f53fb4]
+- Updated dependencies [1e57d34]
+- Updated dependencies [990b959]
+  - @tapflowio/protocol@0.31.0
+  - @tapflowio/audiotap-helper@0.3.16
+  - @tapflowio/agent-core@0.31.0
+
+## 0.30.0
+
+### Minor Changes
+
+- 724835d: An app can be launched with launch arguments and, on iOS, environment variables (#1047). A flow writes `launchApp: { arguments, env }`, and MCP's `launch_app` takes the same two inputs. Arguments are a map of strings, whole numbers, booleans and lists of strings: iOS receives them as `-key value` after the bundle id, which `UserDefaults` reads, and Android as intent extras typed by value. `env` reaches the app's process on iOS and is refused on Android, which has no such channel. A launch carrying either restarts a running app, since a running process has already read its arguments.
+
+  Nothing is dropped silently. One check in `@tapflowio/protocol/launch` refuses the same keys and values at flow load, at the MCP tool, at the relay and at the agent: fractions, keys written with their iOS dash, environment names tapflow's network hook depends on, and launches longer than 8,192 characters. The relay advertises `launch-options` in `agents:listed.features` and refuses arguments for an agent without the `launch-options` capability; clients check the feature before sending, and fail a launch whose `app:launch-done` does not name the applied keys. Run records show argument values and mask env values.
+
+- d5432ce: An app can have launch defaults in `tapflow.config.json` (#1047): `launch.<bundle id>` with `arguments`, `env`, and `envFrom`, which reads an environment value from another variable by name so a secret stays in `.env`. The relay merges them into every `app:launch` for that app (the dashboard's Launch button, MCP `launch_app`, a flow's `launchApp`), key by key with the caller's values winning. An invalid entry, an unset `envFrom` variable, or one naming the relay's own secrets stops the relay from starting; only the commands that start a relay read the section, so `tapflow doctor` and the agent are unaffected.
+
+  Defaults a device cannot take are left out with a warning rather than failing the launch: env on an agent without the new `launch-env` capability (only iOS has it), everything on an agent without `launch-options`. A launch carrying only defaults is marked `defaultsOnly` to the agent, and Android launches without them when no single launcher activity resolves. `app:launch-done.applied` names what reached the app; `RelayClient.launchApp` and `TapflowClient.launchApp` return it, `FlowDriver.launchApp` may resolve to it, run records append the defaults' keys to the `launchApp` step, and MCP's `launch_app` result carries it.
+
+### Patch Changes
+
+- 16c78be: A drag on a device no longer stutters at a steady interval. The agents ran four child processes synchronously on timers, on the event loop that forwards every video frame and touch: the iOS agent's audio poll (`ps` and `plutil`, about 45 ms every 1.5 s) and both agents' resource report (`vm_stat` and `sysctl`, every 5 s). They run asynchronously now, by absolute path and with timeouts, so the stream keeps moving while they do.
+
+  `createResourceSampler()` in `@tapflowio/agent-core/utils` changes with it: `getMemoryUsage()` and `getMemoryPressure()` return promises, and the function takes optional paths for the two tools. Only the agents call it.
+
+- Updated dependencies [16c78be]
+- Updated dependencies [724835d]
+- Updated dependencies [d5432ce]
+  - @tapflowio/agent-core@0.30.0
+  - @tapflowio/protocol@0.30.0
+  - @tapflowio/audiotap-helper@0.3.15
+
+## 0.29.0
+
+### Minor Changes
+
+- 64a7bc0: The boot gate refuses new devices on a Mac whose kernel reports critical memory pressure. Agents report `kern.memorystatus_vm_pressure_level` as `agent:resources.resources.memoryPressure` (`normal`, `warn`, `critical`; macOS only, absent elsewhere). While an agent on a Mac reports `critical`, the relay refuses automated cold boots there with `device:boot-error` `reason: 'host-memory-critical'`, and holds a person's cold boot in the reservation as it does behind another boot; the reading lapses 15 s after the last report that said so. `device:boot-waiting` carries an optional `reason` and is sent again when the wait's reason changes. flow-runner and MCP treat any `reason` on a refused boot as a busy Mac, including one they do not know (`AdmissionReason`, `'unrecognised-refusal'`), so a newer relay's reason is waited out instead of failing the run.
+- d310508: `tapflow flow run` resets the device before its flows, and `--no-reset` turns that off. `device:boot` takes `runReset: { uninstall, clear }` (app ids), which a relay drops rather than refusing the boot when it is malformed; the agent carries it out after the device is up and before `device:ready`, and reports `runReset: { done, failed }` there as `RunResetItem`s. iOS uninstalls the apps the run will install, clears the files of the rest, waits for `simctl bootstatus` on a cold boot, then resets the keychain, `simctl privacy` grants, pasteboard and simulated location; Android `pm clear`s every named app and clears the clipboard over gRPC. `agent-core` adds `runResetSteps`, `resetApps` and `RESETTABLE_APP_ID`, which keeps an id that is not an app id away from `adb shell`. `RelayClient.bootDevice` now returns what the ready said (`BootOutcome`). Run records gain `device_reset_json` (migration 019), written as `requested` at creation and filled from `POST /api/v1/runs/:id/device` right after the boot; the run page shows it.
+- d4055b4: A run can choose which background services an iOS simulator boots with. `device:boot.payload.serviceTier` (`{ name: 'stock' | 'lean' | 'slim', keep }`) asks for a tier; the iOS agent writes exactly that tier's launchd overrides before the boot — reverting the previous one first, so a device a run left slim comes back to a person on exactly the default tier — and restarts a running device that is on another tier. A boot that asks for none gets `agent.lean`'s tier, as before. Each device reports its current tier on register and on `device:ready`, and the relay counts a restart onto another tier as a cold boot for the per-Mac boot gate. `tapflow flow run --service-tier slim --keep push,photos` asks for it; flow-runner exports `parseServiceTier` and `SERVICE_FEATURES`; agent-core exports `sameServiceTier`. `LeanStore.apply` is now private: change a device's tier through `setTier`.
+- 486b1d3: The UI tree carries a text field's placeholder as its own field, `placeholder`, and a bare-text selector falls back to it after label. A field with no label and no identifier could not be found by any selector before; `tapOn: "Nickname"` now finds it. The placeholder is the last stage, after a partial label, so a step that found an element before finds the same one now, and it never matches in part. A step that found nothing because the field had only a placeholder now sees it: `assertNotVisible` on that text, which always passed before, now fails while the field is on screen. iOS reads it from `placeholderValue`, which it keeps after a value is typed. The relay's inbound schema lists the field, so it reaches clients. Android is unchanged for now.
+
+### Patch Changes
+
+- fe644c9: `device:ready` carries an optional `payload.cold`: whether this boot brought the device up, as opposed to finding it already running. Both agents report it. The relay's per-host boot gate, in this release, charges a boot by it. Absent means unknown, never `false`.
+
+- 17aa45f: A tap from a flow or an AI agent on iOS now lasts at least 50ms. Clients send the touch's down and up back to back, and a `UISwitch` ignored most such taps (3 of 20 toggled on iOS 26.5, 20 of 20 with the hold); the agent now holds the up back until the touch has lasted that long, and acks the tap once the up is written. A person's tap and a swipe usually last longer already, so they are rarely held, and one that is held only gains contact time.
+- 0d4a09c: The iOS UI tree reads a text field's identifier and a selected element's label correctly. A field with placeholder text reported an identifier with the placeholder glued on (`email', placeholderValue: 'Email`), so a flow or MCP selector naming it by `id` never matched; a selected tab reported an empty label, so it could not be found by its text once chosen.
+- 5d774ab: Lean mode no longer disables `com.apple.financed`. Wallet's `passd` depends on it and crashed at start-up on lean simulators (3 of 7 measured boots on iOS 26.5, none with it on). A device already lean picks the change up on its next cold boot. The slim tier's `wallet` keep now keeps `com.apple.financed` along with `com.apple.passd`.
+- 0e18ee1: Follow-ups to service tiers. **The feature list is renamed from `allow` to `keep`** (`serviceTier.keep`, `tapflow flow run --keep push,photos`) before any release carried it: "allow push" read as granting the app a permission. `--service-tier stock --keep ...` is refused, since stock switches nothing off. The run record keeps the tier a run asked for (`serviceTier`, migration 018), and the run page shows it. The dashboard marks a running device a run left slim (**Most services off**) and says in the info card that a restart turns its services back on. `tapflow doctor` counts devices by tier (`on (2 devices: 1 lean, 1 slim now)`). And a simulator whose override marker cannot be read is put back on its plist defaults for every label a tier can touch, instead of having its current overrides recorded as the originals and left off for good: `LeanStore` takes the managed labels as its second constructor argument (`MANAGED_LABELS`).
+- Updated dependencies [1445649]
+- Updated dependencies [fe644c9]
+- Updated dependencies [c5acd02]
+- Updated dependencies [c9f1ff8]
+- Updated dependencies [1e41b29]
+- Updated dependencies [64a7bc0]
+- Updated dependencies [d310508]
+- Updated dependencies [0e18ee1]
+- Updated dependencies [d4055b4]
+- Updated dependencies [486b1d3]
+  - @tapflowio/protocol@0.29.0
+  - @tapflowio/agent-core@0.29.0
+  - @tapflowio/audiotap-helper@0.3.14
+
+## 0.28.1
+
+### Patch Changes
+
+- @tapflowio/protocol@0.28.1
+- @tapflowio/agent-core@0.28.1
+- @tapflowio/audiotap-helper@0.3.13
+
+## 0.28.0
+
+### Patch Changes
+
+- 63ec021: The published packages carry the license texts they need. `tapflow` includes `LICENSE`, which `files` already listed but which was missing from the package directory. `@tapflowio/android-agent` and `@tapflowio/ios-agent` add `LICENSE-APACHE-2.0` and a `NOTICE` for the Apache-2.0 code they ship: scrcpy-server and the Android Emulator's `emulator_controller.proto` in the Android agent, logic derived from baguette in the iOS agent.
+- 03fa46f: Booting an iOS simulator that is already running stops the audio capture its last boot started before starting a new one. Each re-boot used to leave an `audiotap-helper` process and a 1.5 s poll behind.
+- 8e304d6: UI tree frames are clipped to the screen and an element wholly off it is left out, as on Android, so a screen with content scrolled or animated off it no longer makes flow-runner and the MCP server refuse the whole tree (`invalid response shape`). The far edge is rounded down, so `x + width` never passes 1.
+- e59056e: Each iOS simulator gets its own UI-tree runner, so reading one device no longer stops another device's runner. The runner picks a free port itself, announces it, and answers `/health` with a token the agent passed, so a runner left on a port by another agent is never read from. The built runner is rebuilt when its sources or Xcode change. `tapflow agent start` and `tapflow start` disconnect their agents on `SIGTERM` as they do on Ctrl+C, so no runner outlives it.
+- 0c32562: The iOS agent starts its UI-tree runner as soon as a device a flow runner or MCP client booted is ready, instead of on the first tree query, so the first selector step after a boot no longer spends the runner's 8–9 s cold start inside its timeout. The relay tells the agent who is booting by adding `automation` to the forwarded `device:boot`; a dashboard boot is not warmed. A runner killed from outside, or left without its simulator when the simulator was shut down outside tapflow, is now replaced on the next query instead of being asked again until xcodebuild exits.
+- Updated dependencies [9b68ce4]
+- Updated dependencies [d17a75f]
+- Updated dependencies [acaf4dc]
+  - @tapflowio/protocol@0.28.0
+  - @tapflowio/agent-core@0.28.0
+  - @tapflowio/audiotap-helper@0.3.12
+
 ## 0.27.1
 
 ### Patch Changes

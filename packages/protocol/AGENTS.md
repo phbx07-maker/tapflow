@@ -44,11 +44,28 @@ The cost of a broad name is ambiguity about what belongs — answered by the two
   - **`SchemaExact` ties each schema to its interface**, and refuses `z.custom<T>()` and a
     `const s: z.ZodType<T>` annotation by kind, because both produce `T` with no `any` for `IsAny` to
     catch and would compare `T` with itself.
-  - **The envelope is judged before the payload**, so a payload failure on one of the thirteen correlated
+  - **The envelope is judged before the payload**, so a payload failure on one of the thirteen answerable
     browser requests comes back as `bad-payload` carrying the address and the correlator — which is what
     lets the relay answer it instead of dropping it. `ANSWERABLE` is that set; keeping it equal to the
     correlated request set is `scripts/__tests__/correlatedRequestsGated.test.mjs`'s job, because
     nothing else compares the two.
+
+- **Which hardware buttons a platform can press** lives in `src/buttons/`, reached as
+  `@tapflowio/protocol/buttons`: Android's closed map, iOS's aliases onto chrome button names, and
+  `buttonAvailability`. Both agents read it and so does flow-runner, which refuses a flow pressing a
+  button the device lacks before it runs. Here rather than in either agent for the reason the package
+  exists — two copies of "which buttons exist" drift, and the drift would be a flow refused where it works
+  or let through where the agent presses nothing.
+
+- **Which way a screen is turned** lives in `src/screen/`, reached as `@tapflowio/protocol/screen`:
+  `chromeOrientation` reads portrait or landscape off a device's chrome, and `toFramePoint` carries a point
+  from the app's interface onto the portrait framebuffer a touch is sent on, by the tree response's
+  `interfaceTurn`. flow-runner and mcp-server both read it, because the two drivers place touches from the
+  same tree and a second copy of the transform would let them disagree about where a landscape tap lands.
+  `interfaceTurn` is the **app's** turn, not the device's: measured, a portrait-locked app on a device held
+  sideways reports turn 0, and a device-based transform would move every tap on it. Its skew is the
+  add-a-member case below: an older agent or relay omits the field, and every consumer reads absence as
+  no turn, which is what it did before the field existed.
 
 - **The connection handshake's query parameters**, as prose rather than types — see
   [Connection handshake](#connection-handshake--what-the-upgrade-url-carries). No message carries them, but a
@@ -141,8 +158,8 @@ rather than per tab-storage is a relay implementation decision and lives in
 ## Request/response correlation — `requestId`, required on both sides
 
 Correlated by `requestId` today: `screenshot`, `ui:tree`, `clipboard`, the app commands (`open-url`,
-`app:install`, `app:launch`, `app:clear-state`), the device lifecycle (`device:boot`, `device:shutdown` — see
-「Lifecycle correlation」), and **the inputs an ack answers** (see 「Input correlation」). What is left correlates
+`app:install`, `app:launch`, `app:clear-state`), `network:set`, the device lifecycle (`device:boot`,
+`device:shutdown` — see 「Lifecycle correlation」), the lease (`device:lease`, which names no session), and **the inputs an ack answers** (see 「Input correlation」). What is left correlates
 by `sessionId` + message type, and the reason a pair is *not* in the set is always one of the two below.
 
 `#499` was the last of the defects that came from having no correlator, and it was the sharpest: the four pairs
@@ -181,6 +198,14 @@ rides for free. `app:install` / `app:launch` arrive with a `buildId` and the rel
 forwards without inspecting, cannot be attributed. Required on the `…ToAgent` members makes dropping the
 copy a compile error; only a test says the copied value is the request's.
 
+**`app:install` can also be answered by the relay, and that is why `app:install-done` sits in
+`RelayOrAgentToBrowser`.** An install uninstalls (iOS) or clears (Android) the app before installing it, so a
+viewer coming back to a device would wipe the state it came back for. With `keepIfInstalled` the relay answers
+`app:install-done` itself when it last installed that build there (identified by id *and* stored path, since
+`builds.id` is reused), and joins an install of it already in flight. It is a request the viewer makes, not a
+policy the relay imposes: a viewer that picks a device fresh sends no flag and gets a clean install, as before.
+The record and every place it is dropped live beside `Session.installed` in the relay.
+
 **No fallback, and one policy at the door.** There is deliberately no fall-back to `sessionId` + type: a
 second correlation strategy is what this work removes. Every browser request declaring a required
 `requestId` is gated at the relay before it is forwarded, rebuilt or answered, because every reply it can
@@ -207,7 +232,8 @@ first written here as putting a pair *outside* correlation, which was wrong by o
 ## Lifecycle correlation — where the correlator is optional, and what that costs
 
 `device:boot` / `device:shutdown` correlate, but not in the shape above: the **request** side of `device:boot`
-is required and every reply is `requestId?`. Absence has exactly one meaning, and it is the one worth stating
+is required and every reply is `requestId?` except `device:boot-waiting`, which only ever answers a held boot
+and so declares it required. Absence on the rest has exactly one meaning, and it is the one worth stating
 at each declaration: **this frame is not the answer to a request.** Not "an old agent" — that reading is what
 made the first draft of this pair wrong.
 
@@ -256,6 +282,8 @@ the id it most recently sent, never `bootIdsRef` membership. The distinction to 
 in-flight install records whoever asked, so correlating it would suppress the case the message exists for.
 What the correlator does buy on the consumer side is narrower and real — `DeviceViewer` decrements a pending
 rebind on `device:ready`, and a replayed ready currently consumes one and fires a duplicate `app:install`.
+That duplicate stopped costing anything in #1087: once the mount's own install has landed, every install it sends
+carries `keepIfInstalled`, and the relay answers it without touching the device.
 
 **The request side is asymmetric for a mechanical reason, not a stylistic one.** A request passes *through* the
 relay, so one door gates and logs every sender at once. A reply does not — the relay forwards it with
@@ -268,9 +296,19 @@ Five requests carry a required `requestId`: the four terminal frames (`input:tou
 `input:key`, `input:button`) and `input:type`. The four replies do too — `input:done`, `input:error`,
 `input:type-done`, `input:type-error`.
 
-**Opening and move frames carry none, and neither does `input:rotate`.** Nothing acks them
+**Opening and move frames carry none, and neither does `input:rotate` or `input:posture`.** Nothing acks them
 (`ios-agent/AGENTS.md`: *"Opening frames stay silent: they carry no ack obligation"*), so an id there would
 name a waiter that does not exist. `input:keyboard:toggle` is out for a different reason — see below.
+
+**`input:touch:cancel` is a terminal frame with no correlator, and that is not a contradiction** (#1115). Only a
+client leaving the session sends it, so nothing is left to wait on it; it is followed by an `input:touch:end`,
+which is answered. That pairing is also the skew answer, by the rule in *Changing what a value means*: an agent that
+cancels injects nothing for the end, and one that predates the message (or a relay that drops it as an unknown type)
+completes the gesture with the end, as before — on the device no combination is worse than today, so no client
+needs a marker.
+The one reader that does need to know is the relay's watcher feed, which would otherwise show that end as a tap: it
+asks for the agent's `touch-cancel` capability. There is no pinch cancel: a pinch is applied by its moves, and scrcpy
+keeps the pointers a cancel leaves.
 
 **Required on both sides, unlike the lifecycle pair**, and the discriminator is the one this file already
 uses: no producer of these four replies sends one unsolicited. `ackInput` on both agents fires on terminal
@@ -299,7 +337,7 @@ downstream could see it.
 does not narrow `msg.requestId` inside the case, so the shortest way to satisfy the reply's required field
 would be `msg.requestId!` — the assertion removed from `open-url` and then from clipboard.
 
-### The eleven input cases became two clauses
+### The twelve input cases became two clauses
 
 `input:*` shared one `case` body. Only five of them are answered, so a gate written into a shared body would
 have dropped every opening and move frame with it: no swipe, no pinch, no rotation, and nothing said.
@@ -370,8 +408,8 @@ claimed *"the escape hatch for a failure the relay cannot correlate to a session
 `SessionStartFailure`'s claimed the reason has **a single producer inside `handleSessionStart`**. Both cannot
 be true, and the program plan recorded that they were both in HEAD.
 
-L5c settled it by removing the general role rather than the specific one. A request naming no session is
-dropped at the relay's door — by the schema in `src/validate/` since #444, and by an `isAddressed`
+L5c settled it by removing the general role rather than the specific one. A request whose schema declares a
+session and names none is dropped at the relay's door — by the schema in `src/validate/` since #444, and by an `isAddressed`
 predicate before that — because answering it would ship a frame whose own required
 `sessionId` `JSON.stringify` erases — and `error` has no `requestId` either, so a caller could not attribute
 the answer and would wait out the same deadline silence costs. With nothing left needing an unaddressed
@@ -405,13 +443,18 @@ so against an old relay the first refused session logged and every later one was
 
 A teammate can watch, read-only, a session an AI client holds: `watch:start` / `watch:stop` from the
 browser, `watch:started` / `watch:refused` in answer, then `watch:holder-left` and `watch:ended` as the
-session moves under the watcher.
+session moves under the watcher, plus `watch:action` — what the holder just did, built by the relay and
+sent to watchers only.
 
 **Who is an AI client is declared, not inferred.** `session:start` carries `clientKind`. Reading it off the
 credential (a PAT means a tool, a cookie means a person) was the first design and was dropped: a new auth
-method would silently reclassify every session. The declaration is safe to trust because of what it grants
-— it opens the *declarer's own* session to watchers and nothing else, so a false one can only expose
-oneself. **Who may watch is decided by authentication instead** (a cookie, or a remote PAT with `view`),
+method would silently reclassify every session. The declaration was safe to trust because of what it
+granted — it opened the *declarer's own* session to watchers, so a false one could only expose oneself.
+**It now also buys admission**: the relay's resource gate lets a non-AI join to a device it has up past the
+memory check (#1043), and an AI kind does not get that pass because its boot warms the UI-tree runner. So
+omitting the kind, as every client before 0.28 does, is treated as a person. That is accepted, not
+overlooked: what a false claim gains is admission on a Mac short of memory, and joining at all already
+needs authentication. **Who may watch is decided by authentication instead** (a cookie, or a remote PAT with `view`),
 never by anything a client says about itself. An absent `clientKind` — any client predating the field — is
 not watchable, deliberately with no fallback.
 
@@ -482,7 +525,7 @@ tables pin it. They come from two producers, and the difference matters to the
   them, so **no compiler sees them.** That is why all twelve forward-only messages were absent from this file until L3, and why
   `scripts/__tests__/browserInboundRouting.test.mjs` exists: it compares the relay's forward case
   labels against this union in both directions.
-- **`RelayOrAgentToBrowser`** — the ten with *both* producers (the relay replays session state to a
+- **`RelayOrAgentToBrowser`** — the ones with *both* producers (the relay replays session state to a
   re-joining viewer, and answers a request it cannot deliver). Declared **once** and referenced by
   both unions. Two copies of one message drift, which is not hypothetical: the dashboard kept its own
   copy of this whole surface and four members had diverged with nothing reporting it.
@@ -508,7 +551,8 @@ a different question from addressing, and the parse does not answer it. The decl
 stay required rather than be widened:
 
 - Every in-repo sender does supply one. `BrowserToRelay` declares `sessionId: string` on every member
-  but `agents:list`, and since L4c all three senders are typed against that union, so the compiler
+  but `agents:list` and `device:lease` — the one asks about every device and the other asks the relay to
+  *choose* one, so neither can name a session. Since L4c all three senders are typed against that union, so the compiler
   enforces it rather than convention. (This bullet used to read "the untyped senders (`mcp-server`,
   `flow-runner`) set it too" — true when written, and falsified by the work that typed them.)
 - `'Session not found'` answers a sessionId that did not **match** — a stale tab, a terminated
@@ -587,7 +631,15 @@ So a change to what an existing wire value *means* is made like this:
    forwards verbatim to the viewer on `session:joined`, `session:rebound` and the device listing, so an
    agent can announce "I mean the new thing" with no schema change, and a viewer can fall back when the
    marker is absent. The relay must stay a conduit for the list for this to work — it checks its own
-   gates through `hasCapability` and never filters the list.
+   gates through `hasCapability` and never filters the list. That marker covers the **relay ↔ agent**
+   pair; for **open tab ↔ relay** it is `AgentsListed.features` (`RelayFeature`), a closed union the relay
+   announces on the listing, so a client can tell a relay that understands a new message from one that
+   drops it in silence. `device:lease` and launch options are gated on it.
+   **Capabilities run agent → relay; nothing ran relay → agent until #1085.** An agent sending a new message to
+   an older relay is the third pair, and `capabilities` cannot cover it: they describe the sender. So
+   `AgentRegistered.features` (`RelayAgentFeature`) is the relay's answer at registration, and an agent sends
+   `agent:devices` only to a relay that said `'device-updates'`. An older relay would have dropped each one with
+   a debug line and no harm; the marker is what keeps the agent from re-reading a list nobody will take.
 
 #662 asked for a version field on `agent:register`. It was not added: the two skews it described never
 shipped (network control, the reason split and `enforcement-lost` all first released together in

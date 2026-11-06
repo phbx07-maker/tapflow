@@ -5,6 +5,9 @@ import { promises as fs } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { PlatformError, MAX_CLIPBOARD_BYTES } from '@tapflowio/agent-core'
+import type { LaunchOptions } from '@tapflowio/protocol'
+import { hasLaunchOptions } from '@tapflowio/protocol/launch'
+import { iosLaunchArgv, simctlChildEnv } from './launchArgs.js'
 
 const execFileAsync = promisify(execFile)
 const ROTATION_HELPER  = join(import.meta.dirname, '..', 'bin', 'rotation-helper')
@@ -36,6 +39,15 @@ function langToKeyboard(lang: string): string {
 // A hung pasteboard call must not strand the caller: the read path holds a sentinel on the
 // device until it finishes, so "never returns" would leave the device clipboard destroyed.
 const CLIPBOARD_CMD_TIMEOUT_MS = 5_000
+// A run reset's device-wide commands take about a second each (measured: keychain 1.0 s, privacy 0.5 s, location 0.5 s).
+// A command this bound kills does not land later, which is why iOS needs nothing like Android's pending `pm clear` wait:
+// measured on iOS 26.5 by killing `simctl uninstall` and `simctl keychain reset` mid-flight, each either finished before
+// the kill or never happened, nothing changed in the 3 s after, and an install or keychain add sent right after the kill
+// survived — CoreSimulatorService runs a device's requests in order.
+const RESET_CMD_TIMEOUT_MS = 10_000
+// `Booted` appears in `simctl list` before the system services are up: `bootstatus` took 6–28 s more on an iOS 26.5
+// simulator. A reset sent in that gap reaches tccd and securityd before they serve.
+const BOOT_STATUS_TIMEOUT_MS = 60_000
 
 // The rotation helper's `mach_msg` waits with no timeout, and rotations are queued one behind another
 // (#910), so one that never returns would hold every later rotation — and the boot that waits on one.
@@ -63,6 +75,7 @@ import type { Device, DeviceStatus } from '@tapflowio/agent-core'
 import type { FormFactor } from '@tapflowio/protocol'
 import { defaultRunner, OutputTooLargeError, type SimctlRunner } from './simctl.js'
 import { KeyboardHelperDaemon } from './KeyboardHelperDaemon.js'
+import { parseIntegratedScreens, countIntegratedPanels, typePanels, type IntegratedScreen, type TypePanel } from './panels.js'
 
 interface SimctlDevice {
   udid: string
@@ -105,11 +118,21 @@ export class ClipboardTooLargeError extends PlatformError {}
 
 /** Bounds the device-type lookup in `formFactorsByType`. Generous: it runs once per connect. */
 const DEVICE_TYPES_TIMEOUT_MS = 10_000
+const IO_ENUMERATE_TIMEOUT_MS = 10_000
+const PLUTIL_TIMEOUT_MS = 5_000
+
+/** A plist as JSON, the way `plutil` converts it. Injectable so tests never read the host's device types. */
+export type PlistReader = (path: string) => Promise<unknown>
+const defaultPlistReader: PlistReader = async (path) =>
+  JSON.parse((await execFileAsync('plutil', ['-convert', 'json', '-o', '-', path], { timeout: PLUTIL_TIMEOUT_MS })).stdout)
 
 export class SimctlWrapper {
   private readonly kbd = new KeyboardHelperDaemon()
 
-  constructor(private readonly runner: SimctlRunner = defaultRunner) {}
+  constructor(
+    private readonly runner: SimctlRunner = defaultRunner,
+    private readonly readPlist: PlistReader = defaultPlistReader,
+  ) {}
 
   /**
    * `timeoutMs` bounds the underlying `xcrun simctl list`. Left off everywhere except the boot poll:
@@ -160,6 +183,42 @@ export class SimctlWrapper {
       if (t.identifier && f) map.set(t.identifier, f)
     }
     return map
+  }
+
+  /**
+   * How many integrated panels each of `typeIds` has, from its `capabilities.plist`. A type whose plist
+   * cannot be read counts as one panel: that is every device type before the Duo, and a wrong "one" leaves
+   * a multi-panel device on the Indigo path, which is how it behaved before this existed.
+   */
+  async integratedPanelCounts(typeIds: string[]): Promise<Map<string, number>> {
+    const wanted = new Set(typeIds)
+    const counts = new Map<string, number>()
+    if (wanted.size === 0) return counts
+    const out = await this.runner.execWithOpts({ timeoutMs: DEVICE_TYPES_TIMEOUT_MS }, 'list', 'devicetypes', '-j')
+    const parsed = JSON.parse(out) as { devicetypes?: Array<{ identifier?: string; bundlePath?: string }> }
+    await Promise.all((parsed.devicetypes ?? []).map(async (t) => {
+      if (!t.identifier || !t.bundlePath || !wanted.has(t.identifier)) return
+      const plist = await this.readPlist(join(t.bundlePath, 'Contents', 'Resources', 'capabilities.plist')).catch(() => null)
+      counts.set(t.identifier, countIntegratedPanels(plist))
+    }))
+    return counts
+  }
+
+  /** The integrated panels of `typeId` — empty when the type or its plist lists none (Xcode 26). **Rejects when
+   *  the plist cannot be read**, unlike `integratedPanelCounts`: `TypePanels` keeps an answer for the life of the
+   *  process and drops only a rejection, so a slow `plutil` read as "no panels" stood until the agent restarted —
+   *  the unfolded panel drawn a quarter off, and the panels at two scales. */
+  async typePanels(typeId: string): Promise<TypePanel[]> {
+    const out = await this.runner.execWithOpts({ timeoutMs: DEVICE_TYPES_TIMEOUT_MS }, 'list', 'devicetypes', '-j')
+    const parsed = JSON.parse(out) as { devicetypes?: Array<{ identifier?: string; bundlePath?: string }> }
+    const type = (parsed.devicetypes ?? []).find((t) => t.identifier === typeId)
+    if (!type?.bundlePath) return []
+    return typePanels(await this.readPlist(join(type.bundlePath, 'Contents', 'Resources', 'capabilities.plist')))
+  }
+
+  /** The integrated panels of a booted device. Their UUIDs change on every boot, so this is read per boot. */
+  async integratedScreens(udid: string): Promise<IntegratedScreen[]> {
+    return parseIntegratedScreens(await this.runner.execWithOpts({ timeoutMs: IO_ENUMERATE_TIMEOUT_MS }, 'io', udid, 'enumerate'))
   }
 
   async boot(deviceId: string): Promise<void> {
@@ -287,12 +346,19 @@ export class SimctlWrapper {
     await this.runner.exec('uninstall', udid, bundleId)
   }
 
+  /** `uninstallApp` for a run reset, bounded: it gates the boot's ready, and a wedged CoreSimulatorService would hold
+   *  that boot with nothing able to release it. */
+  async uninstallAppForReset(udid: string, bundleId: string): Promise<void> {
+    await this.runner.execWithOpts({ timeoutMs: RESET_CMD_TIMEOUT_MS }, 'uninstall', udid, bundleId)
+  }
+
   // pm-clear analog for the simulator: wipe the app's data-container contents
   // (Documents / Library / tmp) instead of uninstalling, so the installed
   // binary survives and flow-runner clearState → launchApp keeps working.
-  async clearAppData(udid: string, bundleId: string): Promise<void> {
-    await this.runner.exec('terminate', udid, bundleId).catch(() => { /* not running is fine */ })
-    const out = await this.runner.exec('get_app_container', udid, bundleId, 'data')
+  async clearAppData(udid: string, bundleId: string, timeoutMs?: number): Promise<void> {
+    const exec = (...args: string[]) => (timeoutMs === undefined ? this.runner.exec(...args) : this.runner.execWithOpts({ timeoutMs }, ...args))
+    await exec('terminate', udid, bundleId).catch(() => { /* not running is fine */ })
+    const out = await exec('get_app_container', udid, bundleId, 'data')
     const container = out.trim()
     if (!container.startsWith('/')) {
       throw new PlatformError(`cannot resolve data container for ${bundleId}: ${container || 'empty simctl output'}`)
@@ -304,14 +370,54 @@ export class SimctlWrapper {
     }
   }
 
+  /** `clearAppData` for an app that may not be installed: nothing installed is nothing to clear. Bounded, for the
+   *  reason `uninstallAppForReset` gives. */
+  async clearAppDataIfInstalled(udid: string, bundleId: string): Promise<void> {
+    try {
+      await this.clearAppData(udid, bundleId, RESET_CMD_TIMEOUT_MS)
+    } catch (e) {
+      // simctl's answer for an app that is not installed (`NSPOSIXErrorDomain, code=2`). Anything else is a failure.
+      if (/No such file or directory/.test(String((e as { stderr?: unknown }).stderr ?? (e as Error).message))) return
+      throw e
+    }
+  }
+
+  /** Waits until the device's system services are up, not only `Booted` in the device list. */
+  async waitForBootStatus(udid: string): Promise<void> {
+    await this.runner.execWithOpts({ timeoutMs: BOOT_STATUS_TIMEOUT_MS }, 'bootstatus', udid)
+  }
+
+  /** Every keychain item on the device. Roots added with `keychain add-root-cert` stay trusted (measured). */
+  async resetKeychain(udid: string): Promise<void> {
+    await this.runner.execWithOpts({ timeoutMs: RESET_CMD_TIMEOUT_MS }, 'keychain', udid, 'reset')
+  }
+
+  /** Every app's grants for the services simctl names (`simctl help privacy`); notifications are not one of them. */
+  async resetPrivacy(udid: string): Promise<void> {
+    await this.runner.execWithOpts({ timeoutMs: RESET_CMD_TIMEOUT_MS }, 'privacy', udid, 'reset', 'all')
+  }
+
+  async clearLocation(udid: string): Promise<void> {
+    await this.runner.execWithOpts({ timeoutMs: RESET_CMD_TIMEOUT_MS }, 'location', udid, 'clear')
+  }
+
   async installApp(udid: string, appPath: string): Promise<void> {
     await this.runner.exec('install', udid, appPath)
   }
 
   // Returns the launched app's host PID (`simctl launch` prints "<bundleId>: <pid>"), or null if it
   // can't be parsed. The audiotap-helper taps this PID; non-audio callers ignore it.
-  async launchApp(udid: string, bundleId: string): Promise<number | null> {
-    const out = await this.runner.exec('launch', udid, bundleId)
+  //
+  // With options, a running app is terminated first: `simctl launch` on a running bundle returns the existing pid and
+  // starts nothing, so the arguments would reach no process. Without them a running app is only brought forward, as
+  // it always was.
+  async launchApp(udid: string, bundleId: string, options?: LaunchOptions): Promise<number | null> {
+    const out = hasLaunchOptions(options)
+      ? await this.runner.execWithOpts(
+        { env: simctlChildEnv(options?.env) },
+        'launch', '--terminate-running-process', udid, bundleId, ...iosLaunchArgv(options?.arguments),
+      )
+      : await this.runner.exec('launch', udid, bundleId)
     const m = out.match(/:\s*(\d+)\s*$/)
     return m ? Number(m[1]) : null
   }

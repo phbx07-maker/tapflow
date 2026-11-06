@@ -24,7 +24,7 @@ All color values are defined as CSS variables in `src/index.css`. Tailwind refer
 | Token | Light | Dark | Use |
 |-------|-------|------|-----|
 | `--background` | `#fafafa` | `#171717` | Page background |
-| `--card` | `#ffffff` | `#1c1c1c` | Card, popover, dialog surface |
+| `--card` / `--popover` | `#ffffff` | `#1c1c1c` | Card surface; `--popover` (same values) for Select and DropdownMenu content. Dialog and AlertDialog use `--background` |
 | `--secondary` / `--muted` / `--accent` | `#f5f5f5` | `#262626` | Inset regions, hover backgrounds |
 
 ### Text
@@ -42,7 +42,7 @@ All color values are defined as CSS variables in `src/index.css`. Tailwind refer
 | `--primary` | `#171717` | `#fafafa` | Primary CTA button, active link |
 | `--primary-foreground` | `#ffffff` | `#171717` | Text on primary surfaces |
 | `--ring` | `#171717` | `#fafafa` | Focus ring |
-| `--sidebar-ring` | `#0070f3` | `#0070f3` | Sidebar focus ring (link blue) |
+| `--sidebar-ring` | `#0076f5` | `#0076f5` | Sidebar focus ring (link blue) |
 
 ### Semantic
 
@@ -50,8 +50,28 @@ All color values are defined as CSS variables in `src/index.css`. Tailwind refer
 |-------|-------|------|-----|
 | `--destructive` | `0 100% 47%` (~`#ee0000`) | `0 70% 62%` | Destructive actions, error states |
 | `--destructive-foreground` | `#ffffff` | `#fafafa` | Text on destructive backgrounds |
+| `--warning` | `48 100% 96%` (~`#fffbeb`) | `31 60% 14%` | Background of a notice that needs attention but blocks nothing |
+| `--warning-foreground` | `31 85% 25%` | `48 65% 78%` | The notice's title. Its body stays `--foreground` |
+| `--warning-border` | `48 97% 77%` (~`#fde68a`) | `31 50% 30%` | The notice's border |
 
 > **Dark mode `--destructive`**: lightness is raised from `47%` to `62%`. Both the `/10` background opacity and the text color need L ≥ 60% to stay visible on dark surfaces.
+
+> **`--warning` is a surface, not a solid colour.** `--destructive` fills a button, so it is the saturated
+> red and its foreground is the text on it. `--warning` is only ever a notice box's pale fill, and
+> `--warning-foreground` its title — never a dot, badge or line of text, where its near-white fill would vanish.
+> Toasts keep sonner's own warning palette, and QASession's status dots and `Stale` label are still raw amber. It follows the avatar palette's rule: light
+> mode pairs a pale fill with a dark title, dark mode a desaturated dark fill with a light one, and the
+> title colours are slot 3's. The body is `--foreground` because it has to be read — `--muted-foreground`
+> on the light fill is 3.5:1. Red stays for errors and destructive actions, so a notice that blocks
+> nothing does not read as a failure next to a field's error. The border is `border-warning-border`:
+> `border-warning` also exists, because the key nests, and paints the near-white fill.
+>
+> ```tsx
+> <div className="rounded-lg border border-warning-border bg-warning px-4 py-3 text-sm">
+>   <p className="font-medium text-warning-foreground">Title</p>
+>   <p className="mt-1">Body</p>
+> </div>
+> ```
 
 ### Border / Input
 
@@ -93,7 +113,7 @@ Only two typefaces are used.
 | Role | Family | Fallback |
 |------|--------|----------|
 | Default sans-serif | Inter (400/500/600) | `ui-sans-serif, system-ui, sans-serif` |
-| Monospace | JetBrains Mono (400) | `ui-monospace, SFMono-Regular, monospace` |
+| Monospace | JetBrains Mono (variable; 400, and 500 where the parent is medium) | `ui-monospace, SFMono-Regular, monospace` |
 
 `font-feature-settings: 'ss01', 'ss02'` is applied globally on `body` to enable Inter's geometric alternate glyphs.
 
@@ -105,7 +125,7 @@ Mono is for the technical layer only — code blocks, `build_number`, `bundle_id
 |----------------|-------|----------|
 | `tracking-display-xl` | `-2.4px` | Hero-level headings |
 | `tracking-display-lg` | `-1.28px` | Section headings |
-| `tracking-display-md` | `-0.96px` | Card titles (Login, etc.) |
+| `tracking-display-md` | `-0.96px` | Login and Setup card titles |
 | `tracking-display-sm` | `-0.6px` | Small display headings |
 | `tracking-body-sm` | `-0.28px` | Small body text |
 | `tracking-tight` | Tailwind default | Sidebar team name, TechLabel |
@@ -114,7 +134,7 @@ Mono is for the technical layer only — code blocks, `build_number`, `bundle_id
 
 | Element | Classes | Use |
 |---------|---------|-----|
-| Card title | `text-2xl font-semibold tracking-display-md` | Login "Welcome back", settings section titles |
+| Card title | `text-2xl font-semibold leading-none tracking-tight` | Every `CardTitle`. Login and Setup override it to `tracking-display-md` |
 | Body emphasis | `text-sm font-medium` | Navigation labels, buttons |
 | Secondary text | `text-sm text-muted-foreground` | Card descriptions, captions |
 | Technical label | `font-mono text-xs tabular-nums tracking-tight` | `build_number`, `bundle_id` (`TechLabel` component) |
@@ -138,9 +158,9 @@ Default card padding: `p-6` (24px). Dense contexts: `p-4` (16px). Sidebar areas:
 | Tailwind class | Value | Use |
 |----------------|-------|-----|
 | `z-sidebar` | 10 | Sidebar |
-| `z-tooltip` | 100 | Tooltips |
-| `z-overlay` | 200 | Modal dim background |
-| `z-modal` | 300 | Modal / dialog content |
+| `z-tooltip` | 100 | Tooltips — **defined, used nowhere**; Tooltip uses `z-[50]` |
+| `z-overlay` | 200 | Modal dim background — **defined, used nowhere**; Dialog and AlertDialog use `z-50` |
+| `z-modal` | 300 | Modal / dialog content — **defined, used nowhere**; Dialog and AlertDialog use `z-50` |
 
 ## Elevation & Depth
 
@@ -148,12 +168,12 @@ Card hierarchy is expressed only through `shadow-card-{n}` tokens. All shadows f
 
 | Level | Tailwind class | Shadow | Use |
 |-------|----------------|--------|-----|
-| 0 | (none) | none | Full-bleed regions, sidebar |
-| 1 | `shadow-card-1` | inset 1px hairline | Flat cards that only need a boundary |
-| 2 | `shadow-card-2` | soft drop + inset | **Default** — most cards |
-| 3 | `shadow-card-3` | stacked drop + inset | Feature cards, emphasis panels |
-| 4 | `shadow-card-4` | float stack + inset | Primary cards (Login, etc.) |
-| modal | `shadow-modal` | 3-layer + inset | Dialogs, dropdown menus |
+| 0 | (none) | none | Not used yet |
+| 1 | `shadow-card-1` | inset 1px hairline | Not used yet |
+| 2 | `shadow-card-2` | soft drop + inset | **Default** — settings sections, the release list |
+| 3 | `shadow-card-3` | stacked drop + inset | Not used yet |
+| 4 | `shadow-card-4` | float stack + inset | The single card of an entry screen (Login, Setup, Invite, Reset password) |
+| modal | `shadow-modal` | 3-layer + inset | **Defined, used nowhere.** Overlays use Tailwind shadows instead: `shadow-lg` for Dialog, AlertDialog, Sheet and the DropdownMenu submenu; sonner's own `0 4px 12px` black at 10% for toasts; `shadow-md` for DropdownMenu and Select content and the MacResources chart tooltip |
 
 Apply via the `level` prop on the `Card` component:
 
@@ -168,64 +188,106 @@ Apply via the `level` prop on the `Card` component:
 
 | Tailwind class | Value | Use |
 |----------------|-------|-----|
-| `rounded-sm` | 4px | Badges, tight inset elements |
+| `rounded-sm` | 4px | Menu and select items, tab triggers, Kbd, dialog and sheet close buttons, tight inset elements |
 | `rounded-md` | 6px | Form inputs, nav buttons, dropdowns |
 | `rounded-lg` | 8px | Cards (`--radius` default) |
 | `rounded-pill` | 100px | Marketing-scale CTA buttons |
-| `rounded-pill-sm` | 64px | Tab ghost pills |
-| `rounded-full` | 9999px | Icon buttons, avatars |
+| `rounded-pill-sm` | 64px | **Defined, used nowhere.** Tabs are a segmented control (`rounded-md` list, `rounded-sm` triggers) |
+| `rounded-full` | 9999px | Icon buttons, avatars, badges |
+
+## States
+
+Every interactive component uses the same state names. A component spec lists only the states it has.
+
+| State | Trigger in code | Look |
+|-------|-----------------|------|
+| `default` | — | The variant's resting tokens |
+| `hover` | `hover:` | Defined per component — usually `--accent`, or the surface at reduced alpha |
+| `focus` | `focus-visible:` (keyboard focus) | 2px `--ring` ring outside a 2px offset filled with `--background` (`ring-offset-background`) — drawn outside the box, never changes its size. On a surface other than `--background` (a card) the offset shows as a band |
+| `disabled` | `disabled:` | 50% opacity, no pointer events |
+
+- **Pressed is motion, not a state.** Every `<button>` and `[role="button"]` that is not `disabled` shifts down 1px
+  while pressed (`translateY(1px)`, 120ms) and keeps its colors, so a pressed variant is drawn only where a
+  component adds one. `SidebarMenuButton` adds `active:bg-sidebar-accent`, the same fill as its hover, so it needs no
+  separate pressed drawing; as a link it does not shift. The rule is global in `src/index.css`:
+
+  ```css
+  button:not([aria-haspopup]):not(:disabled),
+  [role="button"]:not([aria-haspopup]):not(:disabled) {
+    transition-property: color, background-color, border-color, transform;
+    transition-duration: 120ms;
+  }
+  button:active:not([aria-haspopup]):not(:disabled),
+  [role="button"]:active:not([aria-haspopup]):not(:disabled) {
+    transform: translateY(1px);
+  }
+  ```
+
+  Elements with `aria-haspopup` — any trigger that opens an overlay, such as DropdownMenu, Dialog and
+  AlertDialog triggers — are excluded, because the shift glitches when the overlay opens. A Select trigger has `role="combobox"` and no `aria-haspopup`, so it does shift. A `Button`
+  rendered `asChild` as a link does not, since it is neither a `<button>` nor `role="button"`.
+- **The ring is not the same everywhere.** `SidebarMenuButton` uses `--sidebar-ring` (link blue) with no offset,
+  and `SelectTrigger` uses `focus:` rather than `focus-visible:`, so a mouse click shows its ring too. A text `Input`
+  shows it on a click as well: browsers match `:focus-visible` on any focused text field (see [input.md](./design/components/input.md)).
+  Read the component's base classes rather than assuming the shared ring.
+- **A disabled field is shown by its control alone.** `Label` carries `peer-disabled:opacity-70`, but no call site
+  puts a `peer` control before its label, so it never applies. See [label.md](./design/components/label.md).
+- **Error does not change a control.** Inputs have no `aria-invalid` style; the error is the message below the
+  field. Do not draw a red border.
+- **No state that the code lacks.** `selected`, `loading` and similar are drawn only once they exist in code.
+  `Card` and `Badge` are not interactive, so they have no `hover`.
 
 ## Components
 
-### Buttons
+Each component gets its own spec in [`design/components/`](./design/components/), written to one format:
+anatomy, properties (the `cva` keys, verbatim), the tokens per state, and usage. **Values come from code
+and keep their code names** — `default`, not `primary`. To rename one, change the code first.
 
-6 variants × 6 sizes. Defined in `components/ui/button.tsx`.
+`scripts/__tests__/designSpecMatchesCva.test.mjs` checks each spec's property values against the `cva`
+it names, and that every spec below is linked and exists.
 
-**Variants:**
+Axes match the Figma library
+[tapflow-design-system](https://www.figma.com/design/9RPM7LAjqD4pJQNuEGY16b/tapflow-design-system), where each
+spec has its own `— spec` frame. A component with a spec lists only the axis names — the values and their count
+live in the spec, which the check holds to code. A component without a spec yet is `pending`.
 
-| Variant | Style | Use |
-|---------|-------|-----|
-| `default` | `bg-primary text-primary-foreground` | Primary CTA |
-| `destructive` | `bg-destructive/10 text-destructive` (soft) | Delete, leave actions |
-| `outline` | `border bg-background hover:bg-accent` | Secondary actions |
-| `secondary` | `bg-secondary` | Tertiary actions |
-| `ghost` | No background, hover only | Icon buttons, inline actions |
-| `link` | `text-primary underline-offset-4` | Inline link buttons |
+| Component | Source | Axes | Spec |
+|-----------|--------|------|------|
+| Button | `components/ui/button.tsx` | variant × size × state | [button.md](./design/components/button.md) |
+| Label | `components/ui/label.tsx` | hint | [label.md](./design/components/label.md) |
+| Card | `components/ui/card.tsx` | level | [card.md](./design/components/card.md) |
+| Input | `components/ui/input.tsx` | state 3 × content 3 | [input.md](./design/components/input.md) |
+| Select | `components/ui/select.tsx` | size 4 × state 3 × content 2 | [select.md](./design/components/select.md) |
+| Dialog | `components/ui/dialog.tsx` | size 3 × actions 4 | [dialog.md](./design/components/dialog.md) |
+| Separator | `components/ui/separator.tsx` | orientation 2 | [separator.md](./design/components/separator.md) |
+| Badge | `components/ui/badge.tsx` | variant 10 (variant 4 + tone 6) | [badge.md](./design/components/badge.md) |
+| AlertDialog | `components/ui/alert-dialog.tsx` | — | [alert-dialog.md](./design/components/alert-dialog.md) |
+| Tooltip | `components/ui/tooltip.tsx` | — | [tooltip.md](./design/components/tooltip.md) |
+| TechLabel | `components/ui/tech-label.tsx` | tone 2 | [tech-label.md](./design/components/tech-label.md) |
+| TabsTrigger | `components/ui/tabs.tsx` | state 4 | [tabs-trigger.md](./design/components/tabs-trigger.md) |
+| SidebarMenuButton | `components/ui/sidebar.tsx` | variant × size × state | [sidebar-menu-button.md](./design/components/sidebar-menu-button.md) |
+| DropdownMenuItem | `components/ui/dropdown-menu.tsx` | state | [dropdown-menu-item.md](./design/components/dropdown-menu-item.md) |
+| Kbd | `components/ui/kbd.tsx` | context 2 | [kbd.md](./design/components/kbd.md) |
+| SearchInput | `components/ui/search-input.tsx` | state 3 × content 2 | [search-input.md](./design/components/search-input.md) |
+| TableRow | `components/ui/table.tsx` | type 2 × state 3 | [table-row.md](./design/components/table-row.md) |
+| Textarea | `components/ui/textarea.tsx` | state 3 × content 2 | [textarea.md](./design/components/textarea.md) |
+| Breadcrumb | `components/ui/breadcrumb.tsx` | item 3; state 3 (link only) | [breadcrumb.md](./design/components/breadcrumb.md) |
+| Switch | `components/ui/switch.tsx` | checked 2 × state 3 | [switch.md](./design/components/switch.md) |
+| Toast (sonner) | `components/ui/sonner.tsx` (`toast.*()`) | type 5 (4 + loading) | [toast.md](./design/components/toast.md) |
+| Field | assembly pattern — `Label` + control + `FieldHint` / `FieldError` | control 6 × hint 3 × message 3 | [field.md](./design/components/field.md) |
+| UserAvatar | `components/UserAvatar.tsx` | content 7 (image + 6 colors) | [user-avatar.md](./design/components/user-avatar.md) |
 
-`destructive` uses a **soft variant** — translucent tint background with colored text, not a solid red fill.
+Not in this list on purpose: components with no call site, or reachable by no device today (`form.tsx`,
+`avatar.tsx`, `CardFooter`, `Sheet`, `DropdownMenuRadioItem`, and others). Code kept for later is not
+drawn — a designer would be drawing a screen that does not exist.
 
-**Sizes:**
+### Notes not yet moved into a spec
 
-| Size | Height | Use |
-|------|--------|-----|
-| `default` | h-10 (40px) | General buttons |
-| `sm` | h-9 (36px) | Form submit, inline actions |
-| `lg` | h-11 (44px) | Emphasized buttons, auth form submit (Login, Setup) |
-| `icon` | h-10 w-10 | Square icon buttons |
-| `pill` | h-12 (48px) + `rounded-pill` | Marketing-scale CTA |
-| `nav` | h-7 (28px) + `text-xs` | Table inline, navigation |
+These move into the component's spec file when it is written.
 
-### Cards
+#### Navigation (Sidebar)
 
-`components/ui/card.tsx` — elevation controlled via the `level` prop.
-
-```tsx
-<Card level={1}>  {/* flat */}
-<Card level={2}>  {/* default, can be omitted */}
-<Card level={4}>  {/* Login, primary entry screens */}
-```
-
-Composition: `CardHeader` (`p-6`) → `CardTitle` + `CardDescription` → `CardContent` (`p-6 pt-0`) → `CardFooter`.
-
-### Inputs & Forms
-
-`components/ui/input.tsx` — `h-10 rounded-md border border-input bg-background`. shadcn default.
-
-File upload: use the **overlay pencil button on the current image** pattern instead of a "Choose file" button. Trigger the hidden `<input type="file">` via `fileInputRef.current.click()`. Update the preview immediately on selection with `URL.createObjectURL`.
-
-### Navigation (Sidebar)
-
-`components/app-sidebar.tsx` — built on shadcn `Sidebar`. Three groups:
+`components/AppSidebar.tsx` — built on shadcn `Sidebar`. Three groups:
 
 1. **Main nav**: App Center, Mac Resources
 2. **Settings** (`SidebarGroupLabel`): Default (all roles), Team (Admin), Tokens (Admin, Developer, QA) — one rule, `lib/settingsAccess.ts`, for the sidebar and the route guard
@@ -234,7 +296,7 @@ File upload: use the **overlay pencil button on the current image** pattern inst
 Header: team logo + team name, fetched from `/api/v1/settings`. Falls back to `logo.svg` + "tapflow".
 Footer: `UserAvatar` + name/email dropdown (Settings, Log out).
 
-### TechLabel
+#### TechLabel
 
 `components/ui/tech-label.tsx` — `font-mono text-xs tabular-nums tracking-tight`.
 
@@ -242,19 +304,9 @@ Footer: `UserAvatar` + name/email dropdown (Settings, Log out).
 <TechLabel>{build.buildNumber}</TechLabel>
 ```
 
-### UserAvatar
+#### Theme Toggle
 
-`components/user-avatar.tsx` — renders the `avatarUrl` image if present, otherwise the first letter of the name with a hash-based color.
-
-```tsx
-<UserAvatar name={user.displayName} avatarUrl={user.avatarUrl} size={28} />
-```
-
-The placeholder color is determined by `avatarColors(name)`.
-
-### Theme Toggle
-
-`components/theme-toggle.tsx` — based on `next-themes` `useTheme`. Three states: light / dark / system.
+`components/ThemeToggle.tsx` — based on `next-themes` `useTheme`. A `ghost` / `icon` Button with two icons. It starts on `system` (`defaultTheme` in `src/main.tsx`), and a click only ever sets light or dark — from `system` the first click sets dark.
 
 ## Do's and Don'ts
 
@@ -295,22 +347,12 @@ Patterns locked in during implementation. Follow these in all new components and
 
 Components reference the variable only: `bg-destructive/10 text-destructive`.
 
-### Destructive Button Style
-
-Following shadcn v4: **soft variant** — translucent tint background with colored text, not a solid red fill.
-
-```
-bg-destructive/10  text-destructive  hover:bg-destructive/20
-```
-
-In dark mode, `--destructive` must be L ≥ 60% so both the `/10` background and the text color remain legible.
-
 ### Avatar Color System
 
 Name-hash-based 6-slot palette.
 
 ```ts
-// components/user-avatar.tsx
+// lib/avatar.ts
 export function avatarColors(name: string): { bg: string; fg: string }
 ```
 
@@ -337,29 +379,3 @@ Replace "Choose file" buttons with an **overlay pencil button at the bottom-righ
 ```
 
 Update the preview immediately on file selection via `URL.createObjectURL`.
-
-### Button Press Feedback
-
-A `translateY(1px)` press effect is applied globally in `index.css` base layer — not in individual components.
-
-```css
-button:not([aria-haspopup]):not(:disabled),
-[role="button"]:not([aria-haspopup]):not(:disabled) {
-  transition-property: color, background-color, border-color, transform;
-  transition-duration: 120ms;
-}
-button:active:not([aria-haspopup]):not(:disabled) {
-  transform: translateY(1px);
-}
-```
-
-Elements with `aria-haspopup` (Select, DropdownMenu triggers, etc.) are excluded to prevent visual glitches when opening overlays.
-
-### Button Size Guidelines
-
-| Context | size |
-|---------|------|
-| Form submit (Settings, etc.) | `sm` (h-9) |
-| Inline actions within a list | `sm` |
-| Navigation / table inline actions | `nav` (h-7) |
-| Primary CTA (Login, marketing, etc.) | `pill` (h-12) |

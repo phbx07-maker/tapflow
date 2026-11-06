@@ -27,6 +27,15 @@ const ELEMENTS: UIElement[] = [
     enabled: true,
     rawRole: 'android.widget.Button',
   },
+  // A field's placeholder has to survive the relay's inbound schema, which drops keys it does not list.
+  {
+    role: 'input',
+    label: '',
+    placeholder: 'Email',
+    frame: { x: 0.1, y: 0.2, width: 0.8, height: 0.05 },
+    enabled: true,
+    rawRole: 'TextField',
+  },
 ]
 
 
@@ -118,6 +127,21 @@ describe('GET /api/v1/sessions/:sessionId/ui-tree', () => {
     expect(res.headers['content-type']).toContain('application/json')
     expect(JSON.parse(res.body.toString())).toEqual({ elements: ELEMENTS })
 
+    agent.close()
+  })
+
+  // The app's turn rides beside the tree when the agent sent one, and only then (absent = no information).
+  it.each([[270, { interfaceTurn: 270 }], [45, {}]] as const)('TC1b: interfaceTurn %s from the agent → %j in the body', async (sent, extra) => {
+    const { agent, sessionId } = await setupAgent()
+    agent.on('message', (data) => {
+      const msg = JSON.parse(data.toString()) as AgentSocketInbound
+      if (msg.type === 'ui:tree:request') {
+        agent.send(JSON.stringify({ type: 'ui:tree:response', sessionId: msg.sessionId, requestId: msg.requestId, elements: ELEMENTS, interfaceTurn: sent }))
+      }
+    })
+    const res = await httpGet(port, `/api/v1/sessions/${sessionId}/ui-tree`, { Cookie: makeAuthCookie() })
+    expect(res.status).toBe(200)
+    expect(JSON.parse(res.body.toString())).toEqual({ elements: ELEMENTS, ...extra })
     agent.close()
   })
 

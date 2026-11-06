@@ -58,9 +58,23 @@ both files. Today one does: GitHub renders `<video>` and npm does not.
 
 ## Claiming an issue
 
-Issues are not assigned in advance. Open a draft PR or post your findings on the issue and it is yours — a comment reserving one does not hold it, so no issue sits blocked behind an intent that never lands.
+Issues are not assigned in advance. Open a draft PR or post your findings on the issue to claim it. A comment saying you intend to work on something does not reserve it.
 
-Check the labels before you start: `requires: macOS` means the change runs against a real simulator or emulator and cannot be verified without a Mac (Xcode / Android SDK). A `good first issue` without that label needs only Node.js and pnpm.
+Check the labels before you start. `requires: macOS` means the change must be tested on a real simulator or emulator, which requires a Mac with Xcode or the Android SDK. A `good first issue` without that label only requires Node.js and pnpm.
+
+## AI-assisted contributions
+
+tapflow is built with coding agents, and AI-assisted contributions are welcome. We hold all contributions to the same standard, regardless of how the code was written.
+
+**Verify your own changes.** Maintainer review is for checking your reasoning, not for running your code for the first time. Before opening a PR, test what you changed. Run the test that reproduces the bug, and use a real simulator or emulator if the behavior depends on one.
+
+**Claim only what you verified.** In your PR description, distinguish between what you tested and what you couldn't test. Don't claim results you haven't measured, whether in the PR summary, changeset, or changelog.
+
+**Take only issues you can verify.** If an issue has the `requires: macOS` label, you need a Mac with Xcode or the Android SDK to verify the fix. PRs submitted without testing on the required simulator or emulator will be closed, even if the code looks correct. If you don't have the required environment, you can still contribute your findings from the code or logs in an issue comment.
+
+**You are responsible for your PR.** Using a coding agent doesn't change that. Answer review questions yourself, in your own words, and be prepared to explain your changes.
+
+**Disclose AI use and follow the PR template.** State that you used a coding agent and start with [`.github/pull_request_template.md`](./.github/pull_request_template.md). Keep the PR description short. Put technical reasoning near the code and release notes in the changeset. The PR description should link to them rather than repeat them.
 
 ## Branches & releases
 
@@ -71,6 +85,28 @@ Check the labels before you start: `requires: macOS` means the change runs again
 - **A dashboard change names `@tapflowio/relay`**, never `@tapflowio/dashboard`. The dashboard is private and `ignore`d in `.changeset/config.json`, so `pnpm changeset` does not offer it in the package list at all. It is built into the relay's `public/` and ships inside that package, which is where its release note belongs. Naming both in one changeset is rejected by `changeset version`.
 - Releases are driven by [changesets](https://github.com/changesets/changesets). A tag push triggers GitHub Actions → npm publish + GitHub Release. Merging to main does not auto-publish.
 - Never publish with raw `npm publish` — it does not rewrite `workspace:*` dependencies between packages; the changesets → pnpm publish path does.
+
+### Docs follow releases
+
+tapflow.dev deploys from the `docs-production` branch, not from `main`, since v0.28.0. A self-hosted user runs what npm published, and main's docs
+describe features that have not been published yet. The last step of `.github/workflows/release.yml`
+moves `docs-production` to each new stable release. Prereleases and backports leave it where it is
+(`scripts/docs-production.mjs`). The branch cannot be deleted, by anyone: the `protect-docs-production`
+ruleset has no bypass. A push to `main` that changes `docs/` still builds a Vercel Preview, so
+unreleased docs can be checked there; a push that does not is skipped by the Ignored Build Step.
+
+**A docs fix for something already released can go out before the next release.** Merge it to `main`
+first, then cherry-pick that commit onto `docs-production` and push. Read the diff before pushing:
+that push deploys tapflow.dev, so it must not carry a page about an unreleased feature. The next
+release replaces the branch's files with the tagged commit's, so the fix survives only if it merged
+to `main` before that commit. A fix merged later, while a release is being cut, is cherry-picked
+again after the release. Do not push `main` itself to `docs-production`, since that publishes every
+unreleased page at once. The branch holds no `.github/workflows`, so if the commit touches a workflow,
+drop those paths before committing: `git cherry-pick -n <sha>`, then
+`git rm -r -f -q --ignore-unmatch .github/workflows`, then `git commit -C <sha>`. A plain cherry-pick
+is not enough, because a commit that only adds a workflow file applies without a conflict and is
+committed with it. Otherwise the next release's push would remove those files again, and GitHub
+refuses that from the release workflow's token.
 
 ### Publishing the Docker image from a fork
 

@@ -37,6 +37,9 @@ export const INBOUND_DISPOSITION = {
   'session:terminated': { does: 'records the end, and rejects that session\'s waiters with the reason' },
   'device:ready': { settles: 'bootDevice' },
   'device:boot-error': { settles: 'bootDevice' },
+  'device:leased': { does: 'answers `lease`, and arms the waiters for the join and boot replies that follow it on the same request' },
+  'device:lease-refused': { settles: 'lease' },
+  'device:boot-waiting': { ignored: 'Sent only for a person\'s boot: an automated client is refused (`device:boot-error` with a `reason`) instead of held.' },
   'app:install-done': { settles: 'installApp' },
   'app:install-error': { settles: 'installApp' },
   'app:launch-done': { settles: 'launchApp' },
@@ -82,12 +85,14 @@ export const INBOUND_DISPOSITION = {
       + 'depend on the on-screen keyboard\'s visibility.',
   },
   'device:postures': {
-    ignored: 'Which postures a foldable offers, and which it is in. A replay engine does not fold '
-      + 'the device: a flow that needs a posture would have to say so as a step, and none does.',
+    does: 'kept per session for a flow\'s `setPosture`, which picks the end of the list it names and waits for a '
+      + 'later one whose current posture is that id — an empty list is waited past, not taken as an answer',
   },
   'session:chrome': {
     does: 'handed to the stream listener when one is set, so the run\'s video can draw the device frame it was '
-      + 'recorded in; the engine never reads it — selectors come from the UI tree in normalized coordinates',
+      + 'recorded in, and kept per session so the engine can check a flow\'s `pressButton` steps against the buttons '
+      + 'the device declares before running it, and `setOrientation` can tell which way the device is held and wait '
+      + 'for the turn — selectors, and the turn a point is placed by, still come from the UI tree, never from this'
   },
   'session:deviceInfo': {
     does: 'handed to the stream listener when one is set and written into the run\'s video beside the chrome; '
@@ -98,4 +103,5 @@ export const INBOUND_DISPOSITION = {
   'watch:refused': { ignored: 'Answers `watch:start`, which this client never sends.' },
   'watch:holder-left': { ignored: 'Sent only to a watching socket; this client never watches.' },
   'watch:ended': { ignored: 'Sent only to a watching socket; this client never watches.' },
+  'watch:action': { ignored: 'Sent only to a watching socket; this client never watches.' },
 } satisfies Record<BrowserInbound['type'], Disposition>

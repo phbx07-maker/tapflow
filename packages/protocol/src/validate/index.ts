@@ -53,16 +53,16 @@
 import * as z from 'zod'
 
 import type {
-  AgentRegister, AgentResourceReport, AgentsList, AppClearState, AppClearStateDone,
+  AgentDevices, AgentRegister, AgentResourceReport, AgentsList, AppClearState, AppClearStateDone,
   AppClearStateError, AppInstallDone, AppInstallError, AppInstallToRelay, AppLaunchDone,
-  AppLaunchError, AppLaunchToRelay, ClipboardData, ClipboardError, ClipboardRead, ClipboardWrite,
+  AppLaunchError, AppLaunchToRelay, RunResetItem, RunResetReport, ServiceTier, ClipboardData, ClipboardError, ClipboardRead, ClipboardWrite,
   NetworkError, NetworkSet, NetworkState,
-  ClipboardWriteDone, DeviceBoot, DeviceBootError, DeviceBooting, DeviceReady, DeviceShutdown,
+  ClipboardWriteDone, DeviceBoot, DeviceBootError, DeviceLease, DeviceBooting, DeviceReady, DeviceShutdown,
   DeviceShutdownDone, DeviceShutdownError, InputButton, InputDone, InputError, InputKey, InputKeyboardToggle,
-  InputPinchEnd, InputPinchMove, InputPinchStart, InputPosture, InputRotate, InputTouchEnd, InputTouchMove,
+  InputPinchEnd, InputPinchMove, InputPinchStart, InputPosture, InputRotate, InputTouchCancel, InputTouchEnd, InputTouchMove,
   InputTouchStart, InputType, InputTypeDone, InputTypeError, KeyboardToggled, OpenUrl, OpenUrlDone,
   OpenUrlError, ScreenshotDone, ScreenshotError, SessionChrome, SessionDeviceInfo, SessionEnd,
-  SessionLeave, SessionStart, StreamRegister, UiTreeError, UiTreeResponse, WatchStart, WatchStop,
+  SessionActivity, SessionLeave, SessionStart, StreamRegister, UiTreeError, UiTreeResponse, WatchStart, WatchStop,
 } from '../index.js'
 import type { Assert, EnvelopeOf, IsEmpty, SchemaExact } from './assert.js'
 
@@ -75,10 +75,28 @@ import type { Assert, EnvelopeOf, IsEmpty, SchemaExact } from './assert.js'
 // correlator is present-but-empty, which every correlating consumer discards. `.min(1)` does not
 // change what `z.output` infers (`min(minLength): this` — zod 4.4.3 `v4/classic/schemas.d.ts:95`), so
 // it costs the tier assertions nothing.
+const SERVICE_FEATURES = [
+  'push', 'storekit', 'app-store', 'universal-links', 'spotlight', 'siri', 'icloud', 'keychain-sync', 'contacts',
+  'calendar', 'reminders', 'mail', 'photos', 'health', 'homekit', 'imessage', 'widgets', 'wallet', 'maps', 'weather',
+  'news', 'game-center', 'find-my', 'screen-time',
+] as const
+const serviceTier = z.object({ name: z.enum(['stock', 'lean', 'slim']), keep: z.array(z.enum(SERVICE_FEATURES)) })
+/** A tier as an agent reports it. Anything this relay does not know reads as absent rather than refusing the frame. */
+const reportedTier = z.union([serviceTier, z.literal('unsupported')]).optional().catch(undefined)
+
+const RUN_RESET_ITEMS = ['app-uninstall', 'app-files', 'app-data', 'keychain', 'privacy-services', 'pasteboard', 'location'] as const
+const appIds = z.array(z.string().min(1).max(255)).max(32)
+const runResetRequest = z.object({ uninstall: appIds, clear: appIds })
+/** An item this reader does not know is dropped rather than failing the report: a newer agent may reset more. */
+const runResetItems = z.array(z.unknown()).transform((items) => items.filter((i): i is RunResetItem => (RUN_RESET_ITEMS as readonly unknown[]).includes(i)))
+const runResetReport = z.object({ done: runResetItems, failed: runResetItems })
+
 const sessionId = z.string().min(1)
 const requestId = z.string().min(1)
 
 const point = z.object({ x: z.number(), y: z.number() })
+const space = z.literal('frame').optional()
+const touchPoint = z.object({ x: z.number(), y: z.number(), space })
 
 // ── envelope-tier builders ───────────────────────────────────────────────────
 //
@@ -113,9 +131,13 @@ const BROWSER_INBOUND = {
   'session:start': z.object({
     type: z.literal('session:start'), sessionId,
     clientKind: z.union([z.enum(['dashboard', 'mcp', 'flow-runner']), z.string().transform(() => undefined)]).optional(),
+    // Same reasoning as `clientKind`: a value this relay does not know drops the field, never the join.
+    stream: z.union([z.boolean(), z.unknown().transform(() => undefined)]).optional(),
   }),
   'watch:start': z.object({ type: z.literal('watch:start'), sessionId }),
   'watch:stop': z.object({ type: z.literal('watch:stop'), sessionId }),
+  // Capped here as well as cut by the clients: an over-long frame is dropped whole, never answered.
+  'session:activity': z.object({ type: z.literal('session:activity'), sessionId, label: z.string().min(1).max(200) }),
   'session:end': z.object({ type: z.literal('session:end'), sessionId }),
   'session:leave': z.object({ type: z.literal('session:leave'), sessionId }),
   'device:boot': z.object({
@@ -127,7 +149,28 @@ const BROWSER_INBOUND = {
       resetMode: z.enum(['app-only', 'full-erase']).optional(),
       acceptH264: z.boolean().optional(),
       secureContext: z.boolean().optional(),
+      serviceTier: serviceTier.optional(),
+      // A malformed one drops the reset, never the boot: the agent's report is what says a reset happened, so a run
+      // reads the absence and warns rather than being refused for an optional feature.
+      runReset: runResetRequest.optional().catch(undefined),
     }),
+  }),
+  // Every payload field reads an unusable value as absent, and the payload itself does too: the message has no
+  // session, so a refusal here would have no address and the client would wait out its deadline. The relay
+  // answers what it cannot serve (`device:lease-refused`, `bad-request`). Only a bad `requestId` drops the frame,
+  // and then nothing could have been answered anyway.
+  'device:lease': z.object({
+    type: z.literal('device:lease'),
+    requestId,
+    payload: z.object({
+      platform: z.enum(['ios', 'android']).optional().catch(undefined),
+      buildId: z.number().int().positive().optional().catch(undefined),
+      serviceTier: serviceTier.optional().catch(undefined),
+      acceptH264: z.boolean().optional().catch(undefined),
+      runReset: runResetRequest.optional().catch(undefined),
+      stream: z.boolean().optional().catch(undefined),
+      exclude: z.array(sessionId).max(64).optional().catch(undefined),
+    }).catch({}),
   }),
   'device:shutdown': z.object({
     type: z.literal('device:shutdown'),
@@ -140,8 +183,16 @@ const BROWSER_INBOUND = {
   // worked, and left this message as the single special case in a class the door now handles uniformly.
   // It was also the wrong diagnosis: nothing was looked up, so "not found" describes a query that never
   // ran.
-  'app:install': z.object({ type: z.literal('app:install'), sessionId, requestId, buildId: z.number().int() }),
-  'app:launch': z.object({ type: z.literal('app:launch'), sessionId, requestId, buildId: z.number().int() }),
+  'app:install': z.object({
+    type: z.literal('app:install'), sessionId, requestId, buildId: z.number().int(), keepIfInstalled: z.boolean().optional(),
+  }),
+  // Shape only. The rules (key form, reserved names, size) are `launchOptionsProblem`'s, which the relay applies in its
+  // handler so the caller is told which key and why, rather than this door's `malformed app:launch payload`.
+  'app:launch': z.object({
+    type: z.literal('app:launch'), sessionId, requestId, buildId: z.number().int(),
+    arguments: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.array(z.string())])).optional(),
+    env: z.record(z.string(), z.string()).optional(),
+  }),
   'app:clear-state': z.object({
     type: z.literal('app:clear-state'), sessionId, requestId,
     payload: z.object({ bundleId: z.string() }),
@@ -149,18 +200,19 @@ const BROWSER_INBOUND = {
   'open-url': z.object({
     type: z.literal('open-url'), sessionId, requestId, payload: z.object({ url: z.string() }),
   }),
-  'input:touch:start': z.object({ type: z.literal('input:touch:start'), sessionId, payload: point }),
-  'input:touch:move': z.object({ type: z.literal('input:touch:move'), sessionId, payload: point }),
+  'input:touch:start': z.object({ type: z.literal('input:touch:start'), sessionId, payload: touchPoint }),
+  'input:touch:move': z.object({ type: z.literal('input:touch:move'), sessionId, payload: touchPoint }),
   // `payload` optional because that is what the wire carries — the dashboard omits it and the agents
   // never read it. See the note on `InputTouchEnd`.
   'input:touch:end': z.object({
     type: z.literal('input:touch:end'), sessionId, requestId, payload: point.optional(),
   }),
+  'input:touch:cancel': z.object({ type: z.literal('input:touch:cancel'), sessionId }),
   'input:pinch:start': z.object({
-    type: z.literal('input:pinch:start'), sessionId, payload: z.object({ f0: point, f1: point }),
+    type: z.literal('input:pinch:start'), sessionId, payload: z.object({ f0: point, f1: point, space }),
   }),
   'input:pinch:move': z.object({
-    type: z.literal('input:pinch:move'), sessionId, payload: z.object({ f0: point, f1: point }),
+    type: z.literal('input:pinch:move'), sessionId, payload: z.object({ f0: point, f1: point, space }),
   }),
   'input:pinch:end': z.object({ type: z.literal('input:pinch:end'), sessionId, requestId }),
   // `modifiers` is a bitmap, not a list — see the note on `InputKey`.
@@ -177,7 +229,10 @@ const BROWSER_INBOUND = {
   }),
   'input:rotate': z.object({
     type: z.literal('input:rotate'), sessionId,
-    payload: z.object({ orientation: z.enum(['portrait', 'landscape']) }).optional(),
+    payload: z.union([
+      z.object({ orientation: z.enum(['portrait', 'landscape']) }),
+      z.object({ direction: z.enum(['clockwise', 'counterclockwise']) }),
+    ]).optional(),
   }),
   'input:posture': z.object({
     type: z.literal('input:posture'), sessionId,
@@ -211,6 +266,16 @@ const BROWSER_INBOUND = {
  *
  *  This is what makes rejection affordable here: `z.input` stays as loose as the wire has ever been
  *  while `z.output` matches the interface, which is what the tier assertion compares. */
+const deviceReports = z.array(z.object({
+  id: z.string(), name: z.string(), platform: z.string(), status: z.string(),
+  osVersion: z.string().optional(),
+  // A form factor this relay does not know is a newer agent, not a broken one: the field goes and
+  // the register stands. Anything that is not a string is still refused, the line `capabilities`
+  // draws — `.catch` over the whole field would swallow that too.
+  formFactor: z.union([z.enum(['phone', 'tablet', 'foldable']), z.string().transform(() => undefined)]).optional(),
+  serviceTier: reportedTier,
+}))
+
 const AGENT_CONSUMED = {
   'agent:register': z.object({
     type: z.literal('agent:register'),
@@ -232,20 +297,21 @@ const AGENT_CONSUMED = {
     agentId: z.string().optional(),
     agentName: z.string().default(''),
     // Deduplication by device id stays in the handler — it is a policy about the *set*, not a shape.
-    devices: z.array(z.object({
-      id: z.string(), name: z.string(), platform: z.string(), status: z.string(),
-      osVersion: z.string().optional(),
-      // A form factor this relay does not know is a newer agent, not a broken one: the field goes and
-      // the register stands. Anything that is not a string is still refused, the line `capabilities`
-      // draws — `.catch` over the whole field would swallow that too.
-      formFactor: z.union([z.enum(['phone', 'tablet', 'foldable']), z.string().transform(() => undefined)]).optional(),
-    })).default([]),
+    devices: deviceReports.default([]),
+  }),
+  'agent:devices': z.object({
+    type: z.literal('agent:devices'),
+    // The same device object as the register's, so the two cannot drift: a list the relay takes at
+    // registration it takes on a refresh too. Required here — an empty list is a list, an absent one is not.
+    devices: deviceReports,
   }),
   'agent:resources': z.object({
     type: z.literal('agent:resources'),
     resources: z.object({
       cpuPercent: z.number(), memUsedMB: z.number(), memTotalMB: z.number(),
       slotsAvailable: z.number(), slotsTotal: z.number(), reportedAt: z.number(),
+      // A level a newer agent adds reads as no reading, rather than costing the whole report.
+      memoryPressure: z.union([z.enum(['normal', 'warn', 'critical']), z.string().transform(() => undefined)]).optional(),
     }),
   }),
   'screenshot:done': z.object({
@@ -268,10 +334,15 @@ const AGENT_CONSUMED = {
       ]),
       label: z.string(),
       identifier: z.string().optional(),
+      placeholder: z.string().optional(),
       frame: z.object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() }),
       enabled: z.boolean(),
       rawRole: z.string().optional(),
     })).default([]),
+    // Optional and forgiving: a value this relay does not know drops the field, not the frame. A closed enum
+    // would refuse the whole tree for one unknown turn, and the caller would wait out the 15 s deadline for a
+    // tree that had arrived.
+    interfaceTurn: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]).optional().catch(undefined),
   }),
   'ui:tree:error': z.object({
     type: z.literal('ui:tree:error'), sessionId, requestId, message: z.string().default(''),
@@ -345,7 +416,8 @@ const INBOUND = { ...BROWSER_INBOUND, ...AGENT_INBOUND, ...STREAM_INBOUND } as c
 // from a session that has never acked as **success** (#457), so a dropped `input:key` would be
 // reported to an MCP caller as an input that landed.
 //
-// Exactly the twelve browser requests that declare a required `requestId`. The relay maps each to the
+// Every browser request that declares a required `requestId` except `device:lease`, which names no
+// session to answer on. The relay maps each to the
 // reply its own waiter reads; `scripts/__tests__/correlatedRequestsGated.test.mjs` derives that set
 // from the protocol and holds all three lists to it.
 const ANSWERABLE = {
@@ -461,7 +533,7 @@ export function parseInbound(raw: unknown): ParseResult {
   const result = INBOUND[known].safeParse(frame)
   if (!result.success) {
     const detail = z.prettifyError(result.error)
-    // Second stage, and only for the twelve. If the envelope stands on its own, the failure is in the
+    // Second stage, and only for these. If the envelope stands on its own, the failure is in the
     // payload and the relay has an address and a correlator to answer with — see `ANSWERABLE`.
     if (Object.hasOwn(ANSWERABLE, known)) {
       const answerable = known as AnswerableType
@@ -530,6 +602,7 @@ type _SessionStart = Assert<V<'session:start', SessionStart>>
 type _SessionEnd = Assert<V<'session:end', SessionEnd>>
 type _SessionLeave = Assert<V<'session:leave', SessionLeave>>
 type _DeviceBoot = Assert<V<'device:boot', DeviceBoot>>
+type _DeviceLease = Assert<V<'device:lease', DeviceLease>>
 type _DeviceShutdown = Assert<V<'device:shutdown', DeviceShutdown>>
 type _AppInstall = Assert<V<'app:install', AppInstallToRelay>>
 type _AppLaunch = Assert<V<'app:launch', AppLaunchToRelay>>
@@ -538,6 +611,7 @@ type _OpenUrl = Assert<V<'open-url', OpenUrl>>
 type _InputTouchStart = Assert<V<'input:touch:start', InputTouchStart>>
 type _InputTouchMove = Assert<V<'input:touch:move', InputTouchMove>>
 type _InputTouchEnd = Assert<V<'input:touch:end', InputTouchEnd>>
+type _InputTouchCancel = Assert<V<'input:touch:cancel', InputTouchCancel>>
 type _InputPinchStart = Assert<V<'input:pinch:start', InputPinchStart>>
 type _InputPinchMove = Assert<V<'input:pinch:move', InputPinchMove>>
 type _InputPinchEnd = Assert<V<'input:pinch:end', InputPinchEnd>>
@@ -552,9 +626,11 @@ type _ClipboardWrite = Assert<V<'clipboard:write', ClipboardWrite>>
 type _NetworkSet = Assert<V<'network:set', NetworkSet>>
 type _WatchStart = Assert<V<'watch:start', WatchStart>>
 type _WatchStop = Assert<V<'watch:stop', WatchStop>>
+type _SessionActivity = Assert<V<'session:activity', SessionActivity>>
 
 type _AgentRegister = Assert<V<'agent:register', AgentRegister>>
 type _AgentResources = Assert<V<'agent:resources', AgentResourceReport>>
+type _AgentDevices = Assert<V<'agent:devices', AgentDevices>>
 type _ScreenshotDone = Assert<V<'screenshot:done', ScreenshotDone>>
 type _ScreenshotError = Assert<V<'screenshot:error', ScreenshotError>>
 type _UiTreeResponse = Assert<V<'ui:tree:response', UiTreeResponse>>
@@ -587,3 +663,39 @@ type _ClipboardWriteDone = Assert<E<'clipboard:write-done', ClipboardWriteDone>>
 type _ClipboardError = Assert<E<'clipboard:error', ClipboardError>>
 type _NetworkState = Assert<E<'network:state', NetworkState>>
 type _NetworkError = Assert<E<'network:error', NetworkError>>
+
+const READY_FACTS = z.object({ payload: z.object({ cold: z.boolean().optional().catch(undefined), serviceTier: reportedTier }) })
+
+/**
+ * What the boot gate reads off a forwarded `device:ready`: `cold`, and the tier the boot came up with. Each is
+ * checked, and reads as `undefined` when absent or malformed.
+ *
+ * `device:ready` stays in the Envelope tier because the relay forwards it, and refusing a malformed one would
+ * leave a viewer waiting on a ready that was dropped. The boot gate reads this one field, so it gets a parse of
+ * its own rather than a cast: the field rule above holds — nothing unchecked reaches a type — without making the
+ * forward depend on the rest of the payload. Absent and malformed read the same, as "unknown".
+ */
+export function readyFacts(frame: unknown): { cold?: boolean; serviceTier?: ServiceTier | 'unsupported' } {
+  const result = READY_FACTS.safeParse(frame)
+  if (!result.success) return {}
+  const { cold, serviceTier: tier } = result.data.payload
+  return { ...(cold !== undefined ? { cold } : {}), ...(tier !== undefined ? { serviceTier: tier } : {}) }
+}
+
+/**
+ * What an agent reported resetting, from a run record's body, or `undefined` when it is not a report. Items this relay
+ * does not know are dropped, not the report.
+ */
+export function readRunResetReport(value: unknown): RunResetReport | undefined {
+  const result = runResetReport.safeParse(value)
+  return result.success ? result.data : undefined
+}
+
+/**
+ * A service tier from anywhere outside a wire frame — a run record's body — checked against the same schema the boot
+ * is, or `undefined` when it is not one. One definition, so a record can never hold a tier a boot would refuse.
+ */
+export function readServiceTier(value: unknown): ServiceTier | undefined {
+  const result = serviceTier.safeParse(value)
+  return result.success ? result.data : undefined
+}

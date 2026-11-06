@@ -34,7 +34,7 @@ Two kinds of people use tapflow. One operator installs it; everyone else install
 - **Relay** — the server between the dashboard and the agents. It serves the dashboard, stores accounts and uploaded builds, and carries the device screen and your input between the browser and an agent. A team runs one.
 - **Agent** — the tapflow process on a Mac that runs iOS simulators and Android emulators and sends their screens to the relay. In these docs "agent" always means the tapflow agent; tools like Claude Code are called "coding agents".
 - **Dashboard** — the tapflow screens you open in a browser. The relay serves it, so there is nothing separate to deploy.
-- **App Center** — the build list inside the dashboard. It has nothing to do with Microsoft App Center. Builds are grouped by app, and an app is a bundle ID on a platform.
+- **App Center** — the build list inside the dashboard. It has nothing to do with Microsoft App Center. Builds are grouped by app, and an app is identified by its bundle ID, which can differ between iOS and Android.
 - **Build** — the app file you test: a simulator `.app.zip` or `.tar.gz`/`.tgz` for iOS, an `.apk` for Android.
 - **QA Session** — the screen where you pick a Mac and a device for a build from App Center and drive the device from your browser.
 - **Role** — what an account may do: Admin, Developer, QA or Viewer. See [Team, roles & tokens](/operate/team-and-roles).
@@ -82,11 +82,15 @@ flowchart TD
 Visual quality and latency may differ between the two. Resolution and decoder adapt to each viewer's connection — see [Streaming Quality](/operate/streaming-quality).
 :::
 
-## Two testing paths {#testing-paths}
+## Three ways to use tapflow {#testing-paths}
 
-tapflow is built for manual testing first: CI or the operator uploads a build, and teammates test it in the browser. The Get started and Test apps sections cover this path.
+There are three ways to use tapflow, and a team can start from any of them. All three run on the same devices and sessions.
 
-There is also an MCP server that lets a coding agent drive the simulator. It is a separate, experimental feature, and the manual path does not depend on it. See [MCP server](/automation/mcp-server).
+- **Manual QA**: CI or the operator uploads a build, and teammates test it in the browser. This is the most mature path, and the Get started and Test apps sections cover it.
+- **AI agents** (experimental): the [MCP server](/automation/mcp-server) lets a coding agent drive a simulator or emulator.
+- **Automation** (experimental): the [flow runner](/automation/flows) replays YAML flows with no LLM calls, mainly in CI.
+
+Each one works on its own, and manual testing never depends on the other two.
 
 ## Next steps {#next-steps}
 

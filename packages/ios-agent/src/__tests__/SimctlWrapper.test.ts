@@ -42,6 +42,63 @@ function mockRunner(outputs: Record<string, string> = {}): SimctlRunner {
 }
 
 describe('SimctlWrapper', () => {
+  // A multi-panel device (iPhone Duo) is told apart by its type's capabilities.plist, read once per connect
+  // and only for the types present. Mutations: count every display (TVOut and CarPlay then make every
+  // phone "multi-panel"); read every type; let one unreadable plist fail the whole lookup.
+  describe('integratedPanelCounts', () => {
+    const TYPES = JSON.stringify({ devicetypes: [
+      { identifier: 'DUO', bundlePath: '/Types/iPhone Duo.simdevicetype' },
+      { identifier: 'PRO', bundlePath: '/Types/iPhone 17 Pro.simdevicetype' },
+      { identifier: 'UNUSED', bundlePath: '/Types/Unused.simdevicetype' },
+      { identifier: 'BROKEN', bundlePath: '/Types/Broken.simdevicetype' },
+    ] })
+    const display = (displayType: string) => ({ displayType })
+    const plists: Record<string, unknown> = {
+      '/Types/iPhone Duo.simdevicetype/Contents/Resources/capabilities.plist':
+        { capabilities: { displays: [display('integrated'), display('integrated'), display('tvOut'), display('carPlay'), display('scene')] } },
+      '/Types/iPhone 17 Pro.simdevicetype/Contents/Resources/capabilities.plist':
+        { capabilities: { displays: [display('integrated'), display('tvOut'), display('carPlay'), display('scene')] } },
+    }
+
+    it('counts integrated panels for the types asked about, and only those', async () => {
+      const read = vi.fn(async (path: string) => {
+        if (!(path in plists)) throw new Error('no such plist')
+        return plists[path]
+      })
+      const counts = await new SimctlWrapper(mockRunner({ list: TYPES }), read).integratedPanelCounts(['DUO', 'PRO', 'BROKEN'])
+      expect(Object.fromEntries(counts)).toEqual({ DUO: 2, PRO: 1, BROKEN: 1 })
+      expect(read.mock.calls.map((c) => c[0])).not.toContain('/Types/Unused.simdevicetype/Contents/Resources/capabilities.plist')
+    })
+
+    it('asks nothing when there are no devices', async () => {
+      const runner = mockRunner({ list: TYPES })
+      expect((await new SimctlWrapper(runner, vi.fn()).integratedPanelCounts([])).size).toBe(0)
+      expect(runner.execWithOpts).not.toHaveBeenCalled()
+    })
+  })
+
+  // Mutation: catch the read failure into "no panels" — TypePanels keeps that for the life of the agent.
+  describe('typePanels', () => {
+    it('rejects when the plist cannot be read, so the answer is asked for again', async () => {
+      const types = JSON.stringify({ devicetypes: [{ identifier: 'DUO', bundlePath: '/Types/iPhone Duo.simdevicetype' }] })
+      const read = vi.fn(async () => { throw new Error('plutil timed out') })
+      await expect(new SimctlWrapper(mockRunner({ list: types }), read).typePanels('DUO')).rejects.toThrow('plutil timed out')
+      // A type that is not there is an answer, not a failure.
+      await expect(new SimctlWrapper(mockRunner({ list: types }), read).typePanels('OTHER')).resolves.toEqual([])
+    })
+  })
+
+  describe('integratedScreens', () => {
+    it('reads the panels from `simctl io <udid> enumerate`, with a timeout', async () => {
+      const text = 'Connected Screens:\n    (1) LCD:\n        Screen ID: 1\n        Unique ID: AAA\n        Device Name: primary\n        Screen Type: Integrated\n        Pixel Size: {1398, 2034}\n'
+      const runner = mockRunner({ io: text })
+      expect(await new SimctlWrapper(runner).integratedScreens('UDID')).toEqual([{ screenId: 1, uuid: 'AAA', deviceName: 'primary', width: 1398, height: 2034, scale: 1, chromeId: null }])
+      const [opts, ...args] = vi.mocked(runner.execWithOpts).mock.calls[0]
+      expect(args).toEqual(['io', 'UDID', 'enumerate'])
+      expect(opts.timeoutMs).toBeGreaterThan(0)
+    })
+  })
+
   // `simctl list devices` carries no device family; `list devicetypes` does, as `productFamily`. The
   // map is read once per connect, never by `listDevices` — that one runs inside the boot poll, whose
   // per-call timeout is the only thing standing between it and a wedged CoreSimulatorService.
@@ -361,6 +418,27 @@ describe('SimctlWrapper', () => {
       const wrapper = new SimctlWrapper(runner)
       await expect(wrapper.launchApp('dev-1', 'com.example.app')).resolves.toBeNull()
     })
+
+    // Without options a running app is only brought forward, as before #1047; with them it is restarted, because a
+    // running process has already read its arguments.
+    it('restarts the app and passes arguments as argv and env as SIMCTL_CHILD_ when given options', async () => {
+      const runner = mockRunner({ launch: 'com.example.app: 4242\n' })
+      const wrapper = new SimctlWrapper(runner)
+      await expect(wrapper.launchApp('dev-1', 'com.example.app', { arguments: { FIRDebugEnabled: true, offset: -1 }, env: { API_HOST: 's.example.com' } })).resolves.toBe(4242)
+      expect(runner.exec).not.toHaveBeenCalled()
+      expect(runner.execWithOpts).toHaveBeenCalledWith(
+        { env: { SIMCTL_CHILD_API_HOST: 's.example.com' } },
+        'launch', '--terminate-running-process', 'dev-1', 'com.example.app', '-FIRDebugEnabled', '"true"', '-offset', '"-1"',
+      )
+    })
+
+    it('treats empty option maps as a plain launch', async () => {
+      const runner = mockRunner()
+      const wrapper = new SimctlWrapper(runner)
+      await wrapper.launchApp('dev-1', 'com.example.app', { arguments: {}, env: {} })
+      expect(runner.exec).toHaveBeenCalledWith('launch', 'dev-1', 'com.example.app')
+      expect(runner.execWithOpts).not.toHaveBeenCalled()
+    })
   })
 
   describe('openUrl', () => {
@@ -657,5 +735,45 @@ describe('SimctlWrapper', () => {
       await expect(new SimctlWrapper(runner).setPasteboard('dev-1', 'x'))
         .rejects.toThrow(/Could not write the device clipboard/)
     })
+  })
+})
+
+describe('SimctlWrapper run reset commands', () => {
+  it('bounds each device-wide reset and names the device explicitly', async () => {
+    const runner = mockRunner()
+    const sw = new SimctlWrapper(runner)
+    await sw.resetKeychain('dev-1')
+    await sw.resetPrivacy('dev-1')
+    await sw.clearLocation('dev-1')
+    await sw.waitForBootStatus('dev-1')
+    const calls = (runner.execWithOpts as ReturnType<typeof vi.fn>).mock.calls
+    expect(calls.map((c) => c.slice(1))).toEqual([
+      ['keychain', 'dev-1', 'reset'], ['privacy', 'dev-1', 'reset', 'all'], ['location', 'dev-1', 'clear'], ['bootstatus', 'dev-1'],
+    ])
+    for (const c of calls) expect((c[0] as SimctlExecOpts).timeoutMs).toBeGreaterThan(0)
+  })
+
+  it('treats an app that is not installed as nothing to clear, and anything else as a failure', async () => {
+    const missing = Object.assign(new Error('Command failed'), { stderr: 'An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=2):\nNo such file or directory' })
+    const runner = mockRunner()
+    vi.mocked(runner.execWithOpts).mockImplementation(async (_o: SimctlExecOpts, ...args: string[]) => { if (args[0] === 'get_app_container') throw missing; return '' })
+    await expect(new SimctlWrapper(runner).clearAppDataIfInstalled('dev-1', 'com.example.app')).resolves.toBeUndefined()
+
+    vi.mocked(runner.execWithOpts).mockImplementation(async (_o: SimctlExecOpts, ...args: string[]) => { if (args[0] === 'get_app_container') throw new Error('CoreSimulatorService connection interrupted'); return '' })
+    await expect(new SimctlWrapper(runner).clearAppDataIfInstalled('dev-1', 'com.example.app')).rejects.toThrow('interrupted')
+  })
+
+  // These gate a boot's ready, so a wedged CoreSimulatorService must not hold it with nothing able to release it.
+  it('bounds the app commands a run reset uses, and only those', async () => {
+    const runner = mockRunner({ get_app_container: '/tmp/tapflow-no-such-container' })
+    const sw = new SimctlWrapper(runner)
+    await sw.uninstallAppForReset('dev-1', 'com.example.app')
+    await sw.clearAppDataIfInstalled('dev-1', 'com.example.app')
+    const bounded = vi.mocked(runner.execWithOpts).mock.calls
+    expect(bounded.map((c) => c[1])).toEqual(['uninstall', 'terminate', 'get_app_container'])
+    for (const c of bounded) expect(c[0].timeoutMs).toBeGreaterThan(0)
+    expect(runner.exec).not.toHaveBeenCalled()
+    await sw.uninstallApp('dev-1', 'com.example.app')
+    expect(runner.exec).toHaveBeenCalledWith('uninstall', 'dev-1', 'com.example.app')
   })
 })

@@ -73,8 +73,13 @@ function forwardedToBrowser(src) {
  *
  * Anchored on `raw` rather than accepting either, so a forward that goes back to the product fails
  * here instead of shipping a compatibility break nothing else would report.
+ *
+ * One named exception: `device:boot-error` sends `fromAgent`, which is `raw` minus `reason`. That key is the
+ * relay's own word that a Mac is busy, and clients wait out any frame carrying one, so an agent may not set
+ * it. Everything else a newer agent adds still rides through — the test below holds that `fromAgent` is
+ * built from `raw` by removing exactly that key.
  */
-const FORWARD_TO_BROWSER = /browserSocket\.send\(JSON\.stringify\(raw\)\)/
+const FORWARD_TO_BROWSER = /browserSocket\.send\(JSON\.stringify\((?:raw|fromAgent)\)\)/
 
 /** `export interface Name { … }` bodies, by name. L1 moved every message out of its union and into one
  *  of these, so a parser that reads only union bodies now finds nothing — it did, and this file's
@@ -208,7 +213,13 @@ describe('browser-inbound routing matches the protocol union', () => {
   it('the parser reached every forward site', () => {
     expect(forwarded.size).toBe(26)
     const sends = (relaySrc.match(/browserSocket\.send\(JSON\.stringify\(raw\)\)/g) ?? []).length
-    expect(sends).toBe(10) // 8 single-label blocks + the 13-label block + the owner-gated block
+    expect(sends).toBe(9) // 7 single-label blocks + the 13-label block + the owner-gated block
+  })
+
+  it('forwards an agent\'s boot error as it arrived, less only the relay-owned reason', () => {
+    const builds = relaySrc.match(/const \{ ([^}]*)\} = raw\n\s*session\.browserSocket\.send\(JSON\.stringify\(fromAgent\)\)/g) ?? []
+    expect(builds).toHaveLength(1)
+    expect(builds[0]).toMatch(/const \{ reason: _\w+, \.\.\.fromAgent \} = raw/)
   })
 
   // Same anti-vacuity for the union parser: it must read through the
@@ -265,20 +276,20 @@ describe('browser-inbound routing matches the protocol union', () => {
 
   it('RelayOrAgentToBrowser is shared by both directions rather than copied', () => {
     const shared = unionMembers(protocolSrc, 'RelayOrAgentToBrowser')
-    expect(shared.size).toBe(14)
+    expect(shared.size).toBe(15)
     for (const name of ['RelayToBrowser', 'AgentToBrowser']) {
       expect(protocolSrc).toContain(`export type ${name} =\n  | RelayOrAgentToBrowser`)
     }
   })
 
   // The field sets, pinned. Without these the check is name-only, and every drift it was written in
-  // response to comes back green: turning all twelve `sessionId` optional, re-optionalising
+  // response to comes back green: turning every forwarded `sessionId` optional, re-optionalising
   // `capabilities`, dropping `payload` off `device:shutdown-done` — same names, same counts. `tsc`
   // does not object either, because the dashboard's consumers compare `msg.sessionId === sessionId`
   // and that still compiles against `string | undefined`.
   //
-  // `sessionId` is required on all twelve forwarded messages and on the seven shared errors, and on two
-  // of the three the relay also replays. `device:ready` is the one exception, and it is deliberate —
+  // `sessionId` is required on every forwarded message and on every shared one except one of the three
+  // the relay replays. `device:ready` is the one exception, and it is deliberate —
   // see the note above the declarations for the measurement.
   //
   // All five message unions are here, not just the browser-inbound three. The bindings in
@@ -294,8 +305,7 @@ describe('browser-inbound routing matches the protocol union', () => {
     AgentToBrowser: {
       'device:booting': 'sessionId',
       'device:shutdown-done': 'payload requestId? sessionId',
-      'app:install-done': 'requestId sessionId',
-      'app:launch-done': 'requestId sessionId',
+      'app:launch-done': 'applied? requestId sessionId',
       'app:clear-state-done': 'requestId sessionId',
       'open-url:done': 'requestId sessionId',
       'input:done': 'requestId sessionId',
@@ -311,8 +321,8 @@ describe('browser-inbound routing matches the protocol union', () => {
       'device:postures': 'payload sessionId',
       'device:ready': 'payload requestId? sessionId?',
       'app:install-error': 'message requestId sessionId',
-      'app:launch-error': 'message requestId sessionId',
-      'device:boot-error': 'message requestId? sessionId',
+      'app:launch-error': 'message reason? requestId sessionId',
+      'device:boot-error': 'message reason? requestId? sessionId',
       'open-url:error': 'message requestId sessionId',
       'app:clear-state-error': 'message requestId sessionId',
       // #491 inverted this pair: `reason` is the closed union a consumer branches on and is now
@@ -327,22 +337,28 @@ describe('browser-inbound routing matches the protocol union', () => {
       // Moved here from RelayToBrowser (#455): both agents answer a shutdown they could not confirm.
       'device:shutdown-error': 'message requestId? sessionId',
       'network:error': 'message requestId sessionId',
+      // Moved here from AgentToBrowser (#1087): the relay answers an install with `keepIfInstalled` itself when the
+      // build is already on the device.
+      'app:install-done': 'requestId sessionId',
     },
     BrowserToRelay: {
       'agents:list': '',
-      // `clientKind` optional: an older client joins as before and is simply not watchable.
-      'session:start': 'clientKind? sessionId',
+      // `clientKind` optional: an older client joins as before and is simply not watchable. `stream` optional too:
+      // only `false` changes anything (no frames to this holder), and an older relay strips it.
+      'session:start': 'clientKind? sessionId stream?',
       'session:end': 'sessionId',
       'session:leave': 'sessionId',
       'device:boot': 'payload requestId sessionId',
+      'device:lease': 'payload requestId',
       'device:shutdown': 'payload requestId? sessionId',
-      'app:install': 'buildId requestId sessionId',
-      'app:launch': 'buildId requestId sessionId',
+      'app:install': 'buildId keepIfInstalled? requestId sessionId',
+      'app:launch': 'arguments? buildId env? requestId sessionId',
       'app:clear-state': 'payload requestId sessionId',
       'open-url': 'payload requestId sessionId',
       'input:touch:start': 'payload sessionId',
       'input:touch:move': 'payload sessionId',
       'input:touch:end': 'payload? requestId sessionId',
+      'input:touch:cancel': 'sessionId',
       'input:pinch:start': 'payload sessionId',
       'input:pinch:move': 'payload sessionId',
       'input:pinch:end': 'requestId sessionId',
@@ -357,9 +373,13 @@ describe('browser-inbound routing matches the protocol union', () => {
       'network:set': 'payload requestId sessionId',
       'watch:start': 'sessionId',
       'watch:stop': 'sessionId',
+      // A2: a flow step's name for watchers; unanswered, so an older relay drops it with nothing waiting.
+      'session:activity': 'label sessionId',
     },
     RelayToAgent: {
-      'agent:registered': 'registeredSessions',
+      // #1085: what the relay accepts beyond every relay's messages; absent from an older one.
+      'agent:registered': 'features? registeredSessions',
+      'agent:devices-applied': 'added removed',
       'stream:request-idr': 'sessionId',
       'network:request-state': 'sessionId',
       'device:shutdown': 'payload requestId? sessionId',
@@ -369,7 +389,11 @@ describe('browser-inbound routing matches the protocol union', () => {
       'ui:tree:request': 'requestId sessionId',
     },
     RelayToBrowser: {
-      'agents:listed': 'sessions',
+      'agents:listed': 'features? sessions',
+      // L2: a person's boot held behind another on the same Mac. Strictly correlated — no unsolicited producer.
+      'device:boot-waiting': 'reason? requestId sessionId until',
+      'device:leased': 'deviceId deviceName platform requestId sessionId source',
+      'device:lease-refused': 'message reason requestId retryable',
       // `watchUrl` only for a holder that declared an AI client kind, and absent from an older relay.
       'session:joined': 'capabilities sessionId watchUrl?',
       'session:terminated': 'reason sessionId',
@@ -380,6 +404,8 @@ describe('browser-inbound routing matches the protocol union', () => {
       'watch:refused': 'message reason sessionId',
       'watch:holder-left': 'sessionId',
       'watch:ended': 'reason sessionId',
+      // A2: what the holder did, built by the relay — never a forwarded input frame.
+      'watch:action': 'action at sessionId',
     },
   }
 

@@ -174,8 +174,13 @@ describe('protocol message interfaces', () => {
     // network condition, so a re-joining viewer had no way to learn it. 72 is the posture pair —
     // `InputPosture` and `DevicePostures`, the foldable work: a device whose screens rearrange needs a
     // way to be asked and a way to say what it offers. 78 is the six `watch:*` messages — a teammate
-    // watching, read-only, the device an AI client is driving.
-    expect(messages.size).toBe(78)
+    // watching, read-only, the device an AI client is driving. 80 is A2's pair: `WatchAction`, what the holder
+    // just did, and `SessionActivity`, the holder's own name for it. 81 is `DeviceBootWaiting` (L2): the relay telling
+    // a person their boot is held behind another on the same Mac. 84 is the lease trio (S5): `DeviceLease`, a flow
+    // runner asking the relay to choose a device, and its two answers. 86 is the device list re-read (#1085):
+    // `AgentDevices`, an agent's list after it changed, and `AgentDevicesApplied`, the sessions the relay made and removed.
+    // 87 is `InputTouchCancel` (#1115): a client leaving mid-gesture had only an end, which completes the touch.
+    expect(messages.size).toBe(87)
     // `InputKey` predates L1 and has always been named; it must be in here too.
     expect(messages.has('InputKey')).toBe(true)
   })

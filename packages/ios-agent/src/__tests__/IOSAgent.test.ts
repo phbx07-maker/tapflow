@@ -11,8 +11,10 @@ import { SimulatorNetwork } from '../SimulatorNetwork.js'
 // A live helper. Since #482 every write reports whether it reached the helper process and the
 // agent acks on that answer, so the mock has to state it — returning undefined would model a
 // helper that silently drops everything. `killHelper()` below flips one over to that state.
+const touchGate = vi.hoisted(() => ({ ready: (): Promise<boolean> => Promise.resolve(true) }))
+
 vi.mock('../TouchHelper', () => ({
-  TouchHelper: vi.fn(function () { return ({
+  TouchHelper: vi.fn(function () { return withMinContact({
     start: vi.fn(),
     stop: vi.fn(),
     isReady: vi.fn(() => true),
@@ -20,12 +22,15 @@ vi.mock('../TouchHelper', () => ({
     // without it makes the ws dispatch swallow a TypeError and send no ack at all, which surfaces
     // as tests hanging with no message rather than failing.
     inputState: vi.fn(() => 'ready'),
+    // A boot holds `device:ready` until this resolves (#1114); a test swaps the gate to hold it.
+    whenReady: vi.fn(() => touchGate.ready()),
     // Asked before readiness for a continuation frame: a gesture whose open never landed can never
     // be finished, however ready the helper becomes.
     ownsGesture: vi.fn(() => true),
     touchStart: vi.fn(() => true),
     touchMove: vi.fn(() => true),
     touchEnd: vi.fn(() => true),
+    touchCancel: vi.fn(() => true),
     pressButton: vi.fn(() => true),
     pressButtonDown: vi.fn(() => true),
     pressButtonUp: vi.fn(() => true),
@@ -36,6 +41,17 @@ vi.mock('../TouchHelper', () => ({
     sendKey: vi.fn(() => true),
   }) }),
 }))
+
+// The agent writes a terminal frame through `touchEndAfterMinContact`, whose answer is `touchEnd`'s once the
+// touch has lasted long enough. Mirrored here without the wait, and non-enumerable so `killHelper` (which
+// rewrites every mock) leaves it following `touchEnd` — a dead helper's dropped up is still answered false.
+function withMinContact<T extends { touchEnd: () => boolean }>(helper: T): T {
+  Object.defineProperty(helper, 'touchEndAfterMinContact', {
+    value: () => Promise.resolve(helper.touchEnd()),
+    enumerable: false,
+  })
+  return helper
+}
 
 // The #482 state: the helper object is still there and the stream is still running, but its
 // child process is gone, so every write is dropped.
@@ -64,6 +80,7 @@ vi.mock('../ScreenCaptureStreamer', async (importOriginal) => {
     ScreenCaptureStreamer: vi.fn(function () { return ({
       start: () => new ReadableStream({ start() {} }),
       requestKeyframe: vi.fn(),
+      selectPanel: vi.fn(),
     }) }),
   }
 })
@@ -89,7 +106,7 @@ vi.mock('@tapflowio/audiotap-helper', () => ({
   isAudioSupported: vi.fn(() => true),
 }))
 vi.mock('../SimProcessTree', () => ({
-  enumerateSimPids: vi.fn(() => [101, 102, 103]),
+  enumerateSimPids: vi.fn(() => Promise.resolve([101, 102, 103])),
 }))
 
 import crypto from 'crypto'
@@ -99,11 +116,19 @@ import { IOSAgent, leanSupported, streamRestartPlan } from '../IOSAgent'
 import type { DeviceChromeLoader, ChromeData } from '../DeviceChromeLoader'
 import { ScreenCaptureStreamer } from '../ScreenCaptureStreamer'
 import { AudioCaptureStreamer } from '../AudioCaptureStreamer'
+import { enumerateSimPids } from '../SimProcessTree'
 import { launchAudioHelper } from '@tapflowio/audiotap-helper'
 import { SimctlWrapper } from '../SimctlWrapper'
-import { LeanStore } from '../LeanStore'
+import { LeanStore, parseDisabledStore } from '../LeanStore'
+import { labelsFor } from '../serviceTiers'
+import type { ServiceTier } from '@tapflowio/protocol'
 import { LEAN_LABELS } from '../leanLabels'
 import { TouchHelper } from '../TouchHelper'
+import { XCUITreeReader } from '../XCUITreeReader'
+import { PanelState } from '../PanelState'
+import { PhysicalOrientation, type DeviceOrientation } from '../PhysicalOrientation'
+import type { GuestHelperNative } from '../GuestHelper'
+import { EventEmitter } from 'events'
 import { barrier, waitForOpen, waitForType, waitForTypeOrNull } from '@tapflowio/test-utils'
 import type { SessionJoined } from '@tapflowio/protocol'
 const MockTouchHelper = vi.mocked(TouchHelper)
@@ -659,6 +684,889 @@ describe('IOSAgent', () => {
         expect(th.touchEnd).toHaveBeenCalledTimes(1)
       }, { timeout: 500 })
 
+      agent.disconnect()
+      browser.close()
+    })
+  })
+
+  // A client leaving mid-gesture sends a cancel before its end (#1115): the helper is asked to cancel, unanswered.
+  describe('input:touch:cancel', () => {
+    beforeEach(() => { MockTouchHelper.mockClear() })
+
+    it('asks the helper to cancel the touch, and sends no ack', async () => {
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      await waitForOpen(browser)
+      const seen: string[] = []
+      browser.on('message', (d, binary) => { if (!binary) seen.push((JSON.parse(String(d)) as { type: string }).type) })
+      const agent = new IOSAgent({ intervalMs: 50 }, mockSimctl(true))
+      await agent.connect(`ws://localhost:${port}`)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+      await waitForType(browser, 'session:joined')
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-cancel', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await waitForType(browser, 'device:ready')
+      await vi.waitFor(() => expect(MockTouchHelper.mock.results.length).toBeGreaterThan(0))
+      const th = MockTouchHelper.mock.results.at(-1)!.value
+      browser.send(JSON.stringify({ type: 'input:touch:start', sessionId: agent.sessionId, payload: { x: 0.5, y: 0.5 } }))
+      browser.send(JSON.stringify({ type: 'input:touch:cancel', sessionId: agent.sessionId }))
+      await vi.waitFor(() => expect(th.touchCancel).toHaveBeenCalledTimes(1))
+      await new Promise((r) => setTimeout(r, 100))
+      expect(seen.filter((t) => t.startsWith('input:'))).toEqual([])
+      agent.disconnect()
+      browser.close()
+    })
+  })
+
+  // The touch helper is started by the boot and drops what it is sent until it says it is ready, so a client acting on
+  // `device:ready` at once was refused its first input (#1114).
+  describe('device:ready waits for the touch helper', () => {
+    beforeEach(() => { MockTouchHelper.mockClear() })
+    afterEach(() => { touchGate.ready = () => Promise.resolve(true) })
+
+    async function boot(options: { touchReadyWaitMs?: number } = {}) {
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      await waitForOpen(browser)
+      const seen: string[] = []
+      browser.on('message', (d, binary) => { if (!binary) seen.push((JSON.parse(String(d)) as { type: string }).type) })
+      const agent = new IOSAgent({ intervalMs: 50, ...options }, mockSimctl(true))
+      await agent.connect(`ws://localhost:${port}`)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+      await waitForType(browser, 'session:joined')
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-touch', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      return { agent, browser, seen }
+    }
+
+    it('is not sent until the helper is ready', async () => {
+      let release: ((ready: boolean) => void) | undefined
+      touchGate.ready = () => new Promise((resolve) => { release = resolve })
+      const { agent, browser, seen } = await boot()
+      // This boot's wait has asked, not merely a helper having been built.
+      await vi.waitFor(() => expect(release).toBeDefined())
+      await new Promise((r) => setTimeout(r, 200))
+      expect(seen).not.toContain('device:ready')
+      release!(true)
+      await vi.waitFor(() => expect(seen).toContain('device:ready'), { timeout: 1000 })
+      agent.disconnect()
+      browser.close()
+    })
+
+    // A shutdown during the wait stops the helper, which ends the wait with `false`; the boot must be abandoned there,
+    // not carry on to announce a device that was just shut down. Holds the order of the wait and the seq check.
+    it('is not sent for a boot a shutdown abandoned during the wait', async () => {
+      let release: ((ready: boolean) => void) | undefined
+      touchGate.ready = () => new Promise((resolve) => { release = resolve })
+      const { agent, browser, seen } = await boot()
+      // This boot's wait has asked, not merely a helper having been built.
+      await vi.waitFor(() => expect(release).toBeDefined())
+      // Past the local stream connect, so the shutdown lands while the boot is waiting on the helper alone.
+      await new Promise((r) => setTimeout(r, 300))
+      browser.send(JSON.stringify({ type: 'device:shutdown', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await vi.waitFor(() => expect(seen).toContain('device:shutdown-done'), { timeout: 2000 })
+      release!(false)
+      await new Promise((r) => setTimeout(r, 200))
+      expect(seen).not.toContain('device:ready')
+      agent.disconnect()
+      browser.close()
+    })
+
+    // A helper being replaced past its own start-up deadline must not leave a device with a picture and no answer.
+    it('is sent anyway once the wait runs out', async () => {
+      touchGate.ready = () => new Promise(() => {})
+      const { agent, browser, seen } = await boot({ touchReadyWaitMs: 100 })
+      await vi.waitFor(() => expect(seen).toContain('device:ready'), { timeout: 2000 })
+      agent.disconnect()
+      browser.close()
+    })
+  })
+
+  // A client turns a tree point into a touch point by the app's turn; a multi-panel device gets none (#1116).
+  describe('ui:tree:response carries the app\'s interface turn', () => {
+    afterEach(() => { vi.restoreAllMocks() })
+
+    it.each([[false, 270], [true, undefined]] as const)('multi-panel %s → interfaceTurn %s', async (multiPanel, expected) => {
+      vi.spyOn(XCUITreeReader.prototype, 'warm').mockImplementation(() => {})
+      vi.spyOn(XCUITreeReader.prototype, 'readWithTurn').mockResolvedValue({ elements: [], interfaceTurn: 270 })
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      await waitForOpen(browser)
+      const agent = new IOSAgent({ intervalMs: 50 }, mockSimctl(true))
+      await agent.connect(`ws://localhost:${port}`)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId, clientKind: 'flow-runner' }))
+      await waitForType(browser, 'session:joined')
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-tree', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await waitForType(browser, 'device:ready')
+      // Driven at the agent's dispatcher: the relay sends `ui:tree:request` for an HTTP caller, not a browser one.
+      const internals = agent as unknown as {
+        lastBundleIds: Map<string, string>
+        multiPanelDevices: Set<string>
+        handleRelayMessage(msg: { type: string; sessionId: string; requestId?: string }): void
+        sendMsg(msg: { type: string }): void
+      }
+      internals.lastBundleIds.set('dev-1', 'com.app')
+      if (multiPanel) internals.multiPanelDevices.add('dev-1')
+      const sent: Array<{ type: string; interfaceTurn?: number }> = []
+      const real = internals.sendMsg.bind(agent)
+      internals.sendMsg = (msg) => { sent.push(msg); real(msg as never) }
+      internals.handleRelayMessage({ type: 'ui:tree:request', sessionId: agent.sessionId!, requestId: 'rq-t' })
+      await vi.waitFor(() => expect(sent.some((m) => m.type === 'ui:tree:response')).toBe(true), { timeout: 2000 })
+      const reply = sent.find((m) => m.type === 'ui:tree:response')!
+      expect(reply.interfaceTurn).toBe(expected)
+      if (expected === undefined) expect(reply).not.toHaveProperty('interfaceTurn')
+
+      agent.disconnect()
+      browser.close()
+    })
+  })
+
+  // The relay tags a boot `automation` when a flow runner or MCP client holds the session; the agent then starts
+  // the UI-tree runner so the first selector step does not spend its cold start. A dashboard boot never does: the
+  // runner costs about 650 MB per device, and manual testing never reads the tree.
+  describe('UI-tree runner warm-up on boot', () => {
+    afterEach(() => { vi.restoreAllMocks() })
+
+    it.each([['flow-runner', 1], ['dashboard', 0]] as const)('warms on a boot by a %s holder: %i call(s)', async (clientKind, calls) => {
+      const warm = vi.spyOn(XCUITreeReader.prototype, 'warm').mockImplementation(() => {})
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      await waitForOpen(browser)
+      const agent = new IOSAgent({ intervalMs: 50 }, mockSimctl(true))
+      await agent.connect(`ws://localhost:${port}`)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId, clientKind }))
+      await waitForType(browser, 'session:joined')
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-warm', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await waitForType(browser, 'device:ready')
+
+      expect(warm).toHaveBeenCalledTimes(calls)
+      if (calls) expect(warm).toHaveBeenCalledWith('dev-1')
+
+      agent.disconnect()
+      browser.close()
+    })
+ 
+    // `test-without-building` boots its destination, so a runner still starting for the device would bring it back up
+    // between our shutdown and the erase, which refuses anything but a shut-down device.
+    it('stops the device\'s runner before an erase boot shuts the device down', async () => {
+      const stopIfDevice = vi.spyOn(XCUITreeReader.prototype, 'stopIfDevice')
+      const simctl = mockSimctl(true)
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      await waitForOpen(browser)
+      const agent = new IOSAgent({ intervalMs: 50 }, simctl)
+      await agent.connect(`ws://localhost:${port}`)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+      await waitForType(browser, 'session:joined')
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-erase', sessionId: agent.sessionId, payload: { deviceId: 'dev-1', resetMode: 'full-erase' } }))
+      await waitForType(browser, 'device:ready')
+
+      expect(stopIfDevice).toHaveBeenCalledWith('dev-1')
+      const shutdownOrder = (simctl.shutdown as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!
+      expect(stopIfDevice.mock.invocationCallOrder[0]!).toBeLessThan(shutdownOrder)
+
+      agent.disconnect()
+      browser.close()
+    })
+  })
+
+  // iPhone Duo (Xcode 27.1): more than one integrated panel. Its input goes through the in-simulator
+  // guest-helper, never the Indigo TouchHelper, whose writes answer success there and land nowhere.
+  describe('a multi-panel device', () => {
+    type GuestProc = EventEmitter & {
+      pid: number; stdout: EventEmitter; stderr: EventEmitter; kill: ReturnType<typeof vi.fn>
+      stdin: EventEmitter & { writable: boolean; write: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> }
+    }
+    const COVER = 'COVER-UUID'
+    const OPEN = 'OPEN-UUID'
+    // A guest-helper that comes up ready and answers every done-command, recording what it was told.
+    // The device the fakes describe: which panel is lit and which way the device is held. The helper's commands
+    // move it the way the Duo does (measured, M1): past 90° the unfolded panel lights, a fold leaves the way it
+    // is held alone, and each `orient` label is the physical orientation of the same name on either panel.
+    const HELD: Record<string, DeviceOrientation> = {
+      portrait: 'portrait', 'landscape-right': 'landscapeRight', pud: 'portraitUpsideDown', 'landscape-left': 'landscapeLeft',
+    }
+    const heldAs = (held: () => string) => new PhysicalOrientation({ readOrientation: async () => ({ result: { deviceOrientation: held() } }) })
+    function duoWorld() {
+      const world: { open: boolean; held: DeviceOrientation; reads: number } = { open: false, held: 'portrait', reads: 0 }
+      const panelState = new PanelState({ readDisplays: async () => (world.reads++, { result: { displays: [
+        { name: 'LCD', displayId: 1, active: !world.open, currentOrientation: 'rot0', type: { integrated: {} } },
+        { name: 'LCD-1', displayId: 3, active: world.open, currentOrientation: 'rot90', type: { integrated: {} } },
+      ] } }) }, 300)
+      const physical = heldAs(() => world.held)
+      const onCommand = (line: string) => {
+        const [cmd, a, b] = line.trim().split(' ')
+        if (cmd === 'hinge') { world.open = Number(b) > 90; void a }
+        if (cmd === 'orient') world.held = HELD[a]
+      }
+      return { world, panelState, physical, onCommand }
+    }
+    function guestNative(opts: { fatal?: string; unavailable?: string; onCommand?: (line: string) => void; unanswered?: string[]; silent?: boolean } = {}) {
+      const procs: GuestProc[] = []
+      let readied = 0
+      const native = {
+        spawn: vi.fn<GuestHelperNative['spawn']>(() => {
+          const proc = new EventEmitter() as GuestProc
+          proc.pid = 50_000 + procs.length
+          proc.stdout = new EventEmitter()
+          proc.stderr = new EventEmitter()
+          proc.kill = vi.fn(() => true)
+          proc.stdin = Object.assign(new EventEmitter(), {
+            writable: true,
+            end: vi.fn(),
+            write: vi.fn((line: string) => {
+              opts.onCommand?.(line)
+              const cmd = line.split(' ')[0]
+              if (cmd !== 'touch' && cmd !== 'pinch' && !opts.unanswered?.includes(cmd)) setImmediate(() => proc.stdout.emit('data', Buffer.from(`done 0 ${cmd}\n`)))
+              return true
+            }),
+          }) as never
+          setImmediate(() => {
+            if (opts.fatal) { proc.stdout.emit('data', Buffer.from(`fatal ${opts.fatal}\n`)); proc.stdin.writable = false; proc.emit('exit', 3); return }
+            // Silent: running, and never ready — what a helper stalled in its device lookup looks like.
+            if (opts.silent) { proc.stdout.emit('data', Buffer.from(`pid ${proc.pid + 1}\n`)); return }
+            proc.stdout.emit('data', Buffer.from(`pid ${proc.pid + 1}\nready\n`)); readied++
+          })
+          procs.push(proc)
+          return proc as never
+        }),
+        findOrphans: vi.fn<GuestHelperNative['findOrphans']>(async () => []),
+        killPid: vi.fn<GuestHelperNative['killPid']>(),
+        unavailableReason: vi.fn<GuestHelperNative['unavailableReason']>(async () => opts.unavailable ?? null),
+      }
+      const lines = () => procs.flatMap((p) => p.stdin.write.mock.calls.map((c) => String(c[0]).trim()))
+      // Ready, and a tick later for the devicectl reading that says which panel is lit.
+      const ready = async () => {
+        await vi.waitFor(() => expect(readied).toBeGreaterThan(0))
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      return { native, procs, lines, ready }
+    }
+    // devicectl: the Duo is folded, so the cover (display 1) is lit.
+    const folded = () => new PanelState({ readDisplays: async () => ({ result: { displays: [
+      { name: 'LCD', displayId: 1, active: true, currentOrientation: 'rot0', type: { integrated: {} } },
+      { name: 'LCD-1', displayId: 3, active: false, currentOrientation: 'rot90', type: { integrated: {} } },
+    ] } }) })
+    const unfolded = (rotation: string) => new PanelState({ readDisplays: async () => ({ result: { displays: [
+      { name: 'LCD', displayId: 1, active: false, currentOrientation: 'rot0', type: { integrated: {} } },
+      { name: 'LCD-1', displayId: 3, active: true, currentOrientation: rotation, type: { integrated: {} } },
+    ] } }) })
+    function duoSimctl(panels = 2, booted = true): SimctlWrapper {
+      const sw = mockSimctl(booted)
+      Object.assign(sw, {
+        integratedPanelCounts: vi.fn(async () => new Map([['type-iphone-15', panels]])),
+        // The Duo's capabilities: the unfolded panel is drawn turned 270.
+        typePanels: vi.fn(async () => [
+          { deviceName: 'primary', chromeId: 'com.apple.dt.devicekit.chrome.phone15', width: 1398, height: 2034, scale: 3, nativeOrientation: 0 },
+          { deviceName: 'primary-1', chromeId: 'com.apple.dt.devicekit.chrome.phone14', width: 2007, height: 2853, scale: 3, nativeOrientation: 270 },
+        ]),
+        integratedScreens: vi.fn(async () => [
+          { screenId: 1, uuid: COVER, deviceName: 'primary', width: 1398, height: 2034, scale: 3, chromeId: 'com.apple.dt.devicekit.chrome.phone15' },
+          { screenId: 3, uuid: OPEN, deviceName: 'primary-1', width: 2007, height: 2853, scale: 3, chromeId: 'com.apple.dt.devicekit.chrome.phone14' },
+        ]),
+      })
+      return sw
+    }
+    // A frame per panel, told apart by the chrome the loader was asked for; the model's frame has none.
+    // Each panel's expanded composite, at 2×: the unfolded frame is drawn turned (native 270), so it is wide.
+    const COMPOSITES: Record<string, [number, number]> = { phone15: [1000, 1450], phone14: [2000, 1420], model: [1000, 1450] }
+    const chromeOf = (name: string) =>
+      ({ framePng: name, compositeWidth: COMPOSITES[name]?.[0], compositeHeight: COMPOSITES[name]?.[1] } as unknown as ChromeData)
+    function panelChromes() {
+      return { load: vi.fn(async (_type: string, panel?: { chromeId: string }) => chromeOf(panel?.chromeId.split('.').pop() ?? 'model')) } as unknown as DeviceChromeLoader
+    }
+    async function bootedDuo(opts: {
+      panels?: number; boot?: boolean; captureHelper?: boolean; chromeLoader?: DeviceChromeLoader
+      panelState?: PanelState; physical?: PhysicalOrientation; world?: ReturnType<typeof duoWorld>
+      fatal?: string; unavailable?: string; booted?: boolean; pollMs?: number; unanswered?: string[]
+      idlePollMs?: number; quietMs?: number; silent?: boolean; helperBootReadyMs?: number
+    } = {}) {
+      const guest = guestNative({ fatal: opts.fatal, unavailable: opts.unavailable, onCommand: opts.world?.onCommand, unanswered: opts.unanswered, silent: opts.silent })
+      const simctl = duoSimctl(opts.panels, opts.booted)
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      // Everything the viewer receives, from the start: some messages (a re-sent chrome) can land during the boot.
+      const received: Array<{ type: string; payload?: unknown }> = []
+      browser.on('message', (d, isBinary) => {
+        // Binary frames are the stream; a throw here would break the socket for every other listener.
+        if (isBinary) return
+        try { received.push(JSON.parse(String(d))) } catch { /* not a control message */ }
+      })
+      await waitForOpen(browser)
+      // `intervalMs` selects the MJPEG fallback; leaving it out takes the capture-helper path a real agent uses.
+      const agent = new IOSAgent({
+        ...(opts.captureHelper ? {} : { intervalMs: 50 }), guestHelperNative: guest.native,
+        panelState: opts.panelState ?? opts.world?.panelState ?? folded(), foldSettleMs: 500, panelPollMs: opts.pollMs ?? 50,
+        ...(opts.idlePollMs ? { panelIdlePollMs: opts.idlePollMs } : {}), ...(opts.quietMs ? { panelQuietMs: opts.quietMs } : {}),
+        ...(opts.helperBootReadyMs ? { helperBootReadyMs: opts.helperBootReadyMs } : {}),
+        physicalOrientation: opts.physical ?? opts.world?.physical ?? heldAs(() => 'portrait'),
+        ...(opts.chromeLoader ? { chromeLoader: opts.chromeLoader } : {}),
+      }, simctl)
+      await agent.connect(`ws://localhost:${port}`)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+      await waitForType(browser, 'session:joined')
+      if (opts.boot !== false && !opts.fatal && !opts.unavailable) {
+        browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-duo', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+        await waitForType(browser, 'device:ready')
+      }
+      return { agent, browser, guest, simctl, received }
+    }
+    const tap = (browser: WebSocket, sessionId: string, requestId: string) => {
+      browser.send(JSON.stringify({ type: 'input:touch:start', sessionId, payload: { x: 0.5, y: 0.5 } }))
+      browser.send(JSON.stringify({ type: 'input:touch:end', requestId, sessionId, payload: { x: 0.5, y: 0.5 } }))
+    }
+
+    beforeEach(() => { MockTouchHelper.mockClear() })
+
+    it('taps the lit panel through guest-helper and never builds an Indigo channel', async () => {
+      const { agent, browser, guest } = await bootedDuo()
+      await guest.ready()
+      const done = waitForType(browser, 'input:done')
+      tap(browser, agent.sessionId!, 'rq-duo-tap')
+      expect((await done).requestId).toBe('rq-duo-tap')
+      expect(guest.lines()).toEqual(expect.arrayContaining([`touch ${COVER} d 0.5 0.5 0`, `touch ${COVER} u 0.5 0.5 0`]))
+      expect(guest.native.spawn.mock.calls[0][1]).toEqual(['--udid', 'dev-1', '--touchscreen', COVER, '--touchscreen', OPEN])
+      expect(MockTouchHelper).not.toHaveBeenCalled()
+      agent.disconnect()
+      browser.close()
+    })
+
+    it('pastes typed text with a guest ⌘V, not an Indigo key the Duo drops', async () => {
+      const { agent, browser, guest, simctl } = await bootedDuo()
+      await guest.ready()
+      const done = waitForType(browser, 'input:type-done')
+      browser.send(JSON.stringify({ type: 'input:type', requestId: 'rq-duo-type', sessionId: agent.sessionId, payload: { text: 'hi' } }))
+      await done
+      expect(simctl.setPasteboard).toHaveBeenCalledWith('dev-1', 'hi')
+      expect(guest.lines()).toContain('key 7 25 100 7 227')
+      expect(MockTouchHelper).not.toHaveBeenCalled()
+      agent.disconnect()
+      browser.close()
+    })
+
+    it('takes the guest-helper path on a session that was never booted by this agent (an agent restart)', async () => {
+      const { agent, browser, guest } = await bootedDuo({ boot: false })
+      browser.send(JSON.stringify({ type: 'input:touch:start', sessionId: agent.sessionId, payload: { x: 0.5, y: 0.5 } }))
+      await vi.waitFor(() => expect(guest.procs).toHaveLength(1))
+      expect(MockTouchHelper).not.toHaveBeenCalled()
+      agent.disconnect()
+      browser.close()
+    })
+
+    it('stops the helper when the device is shut down, but not when the relay connection is rebuilt', async () => {
+      const { agent, browser, guest } = await bootedDuo()
+      await vi.waitFor(() => expect(guest.procs).toHaveLength(1))
+      const proc = guest.procs[0]
+      const internal = agent as unknown as { cleanupDeviceState(s: unknown): void; deviceStates: Map<string, unknown> }
+      internal.cleanupDeviceState(internal.deviceStates.get(agent.sessionId!))
+      expect(proc.stdin.end).not.toHaveBeenCalled()
+      browser.send(JSON.stringify({ type: 'device:shutdown', requestId: 'rq-off', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await vi.waitFor(() => expect(proc.stdin.end).toHaveBeenCalled())
+      agent.disconnect()
+      browser.close()
+    })
+
+    it('points the capture at the lit panel once the helper has read the panels', async () => {
+      const MockCapture = vi.mocked(ScreenCaptureStreamer)
+      MockCapture.mockClear()
+      const { agent, browser, guest } = await bootedDuo({ captureHelper: true })
+      await guest.ready()
+      // Whichever came first — the stream or the panels — the capture must end up on the cover: built with it,
+      // or switched to it afterwards. Before this, the largest panel was captured, which is dark while folded.
+      await vi.waitFor(() => {
+        expect(MockCapture).toHaveBeenCalled()
+        const last = MockCapture.mock.results.length - 1
+        const switched = (MockCapture.mock.results[last].value as { selectPanel: ReturnType<typeof vi.fn> }).selectPanel.mock.calls
+        const panel = switched.length ? switched.at(-1)![0] : MockCapture.mock.calls[last][4]
+        expect(panel).toEqual({ width: 1398, height: 2034 })
+      })
+      agent.disconnect()
+      browser.close()
+    })
+
+    it('sends the lit panel\'s own frame once the panels are known', async () => {
+      const chromeLoader = panelChromes()
+      const { agent, browser, guest, received } = await bootedDuo({ chromeLoader })
+      const chromes = () => received.filter((m) => m.type === 'session:chrome').map((m) => (m.payload as { framePng: string }).framePng)
+      await guest.ready()
+      await vi.waitFor(() => expect(chromes().at(-1)).toBe('phone15'))
+      // The folded Duo shows its cover upright, and says so; a single-panel device never carries the field.
+      const last = received.filter((m) => m.type === 'session:chrome').at(-1)!.payload as { streamRotation?: number }
+      expect(last.streamRotation).toBe(0)
+      expect(vi.mocked(chromeLoader.load)).toHaveBeenCalledWith('type-iphone-15', { chromeId: 'com.apple.dt.devicekit.chrome.phone15', width: 466, height: 678 })
+      agent.disconnect()
+      browser.close()
+    })
+
+    // An order the tests above leave to timing, forced. Mutation: drop the re-send at the end of the boot (a
+    // frame the helper settled first is overwritten by the model's). The capture switch has no such order to
+    // force any more: the boot waits for the helper, which reads the panels first, so a stream always starts
+    // knowing them — a fold is what switches it, and the unfold test below holds that.
+    it('ends on the lit panel\'s frame when the panels are known before the boot\'s frame has loaded', async () => {
+      let releaseModel: () => void = () => {}
+      const modelHeld = new Promise<void>((r) => { releaseModel = r })
+      const chromeLoader = { load: vi.fn(async (_t: string, panel?: { chromeId: string }) => {
+        if (!panel) await modelHeld
+        return chromeOf(panel?.chromeId.split('.').pop() ?? 'model')
+      }) } as unknown as DeviceChromeLoader
+      const guest = guestNative()
+      const simctl = duoSimctl()
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      const chromes: string[] = []
+      browser.on('message', (d, isBinary) => {
+        if (isBinary) return
+        try { const m = JSON.parse(String(d)); if (m.type === 'session:chrome') chromes.push(m.payload.framePng) } catch { /* not control */ }
+      })
+      await waitForOpen(browser)
+      const agent = new IOSAgent({ intervalMs: 50, guestHelperNative: guest.native, panelState: folded(), chromeLoader }, simctl)
+      await agent.connect(`ws://localhost:${port}`)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+      await waitForType(browser, 'session:joined')
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-duo-race', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await guest.ready()
+      await new Promise((r) => setTimeout(r, 50))
+      releaseModel()
+      await vi.waitFor(() => expect(chromes.at(-1)).toBe('phone15'))
+      agent.disconnect()
+      browser.close()
+    })
+
+    // Mutation: drop the panel's native turn (the unfolded panel would be drawn a quarter off DeviceHub's).
+    it('turns the unfolded panel by the way the device is held plus its own native turn, and says nothing while that is unread', async () => {
+      for (const [held, expected] of [['portrait', 90], ['landscapeRight', 180], ['portraitUpsideDown', 270], ['landscapeLeft', 0], ['sideways', undefined]] as const) {
+        const { agent, browser, guest, received } = await bootedDuo({ chromeLoader: panelChromes(), panelState: unfolded('rot0'), physical: heldAs(() => held) })
+        await guest.ready()
+        await vi.waitFor(() => expect((received.filter((m) => m.type === 'session:chrome').at(-1)?.payload as { framePng?: string })?.framePng).toBe('phone14'))
+        const last = received.filter((m) => m.type === 'session:chrome').at(-1)!.payload as { streamRotation?: number }
+        expect(last.streamRotation, held).toBe(expected)
+        expect('streamRotation' in last, held).toBe(expected !== undefined)
+        agent.disconnect()
+        browser.close()
+      }
+    })
+
+    const postures = (received: Array<{ type: string; payload?: unknown }>) =>
+      received.filter((m) => m.type === 'device:postures').map((m) => m.payload as { postures: Array<{ id: string }>; currentId: string | null })
+
+    // A viewer draws a foldable's skeleton while it boots, and could only know from this. Mutation: report
+    // the product family alone (the Duo is an iPhone).
+    it('registers a multi-panel device as foldable', async () => {
+      const agent = new IOSAgent({ guestHelperNative: guestNative().native }, duoSimctl())
+      await agent.connect(`ws://localhost:${port}`)
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      await waitForOpen(browser)
+      browser.send(JSON.stringify({ type: 'agents:list' }))
+      const listed = await waitForType(browser, 'agents:listed')
+      const sessions = listed.sessions as Array<{ devices: Array<{ formFactor?: string }> }>
+      expect(sessions[0]?.devices[0]?.formFactor).toBe('foldable')
+      agent.disconnect()
+      browser.close()
+    })
+
+    it('offers Folded and Unfolded once the helper is ready, and says it is folded', async () => {
+      const world = duoWorld()
+      const { agent, browser, received } = await bootedDuo({ world })
+      await vi.waitFor(() => expect(postures(received).at(-1)).toEqual({ postures: [{ id: 'closed', label: 'Folded' }, { id: 'open', label: 'Unfolded' }], currentId: 'closed' }))
+      agent.disconnect()
+      browser.close()
+    })
+
+    // DeviceHub draws the cover at half the unfolded device; sized by its own frame, each panel filled the
+    // viewer's height. And from the first frame: one that came without it was drawn large and then shrank.
+    // Mutations: leave it out; take the lit panel's own size; take the height alone (the unfolded frame is
+    // wide); send the first frame before the scale is known.
+    it('sizes every panel by the largest panel, on either, from the first frame', async () => {
+      const world = duoWorld()
+      const { agent, browser, received } = await bootedDuo({ world, chromeLoader: panelChromes(), pollMs: 600_000 })
+      const sent = () => received.filter((m) => m.type === 'session:chrome').map((m) => m.payload as ChromeData)
+      const last = () => sent().at(-1)!
+      await vi.waitFor(() => expect(last()).toMatchObject({ framePng: 'phone15', scaleBasis: 2000 }))
+      expect(sent().map((c) => c.scaleBasis)).not.toContain(undefined)
+      browser.send(JSON.stringify({ type: 'input:posture', sessionId: agent.sessionId, payload: { postureId: 'open' } }))
+      await vi.waitFor(() => expect(last()).toMatchObject({ framePng: 'phone14', scaleBasis: 2000 }))
+      agent.disconnect()
+      browser.close()
+    })
+
+    // On a loaded Mac the helper answered a fold after its panel had lit. Mutation: wait for the answer
+    // before watching the panel (the fold would be reported failed, the device having folded).
+    it('takes a lit panel as the fold done, whether or not the helper has answered', async () => {
+      const world = duoWorld()
+      const { agent, browser, received } = await bootedDuo({ world, chromeLoader: panelChromes(), pollMs: 600_000, unanswered: ['hinge'] })
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('closed'))
+      browser.send(JSON.stringify({ type: 'input:posture', sessionId: agent.sessionId, payload: { postureId: 'open' } }))
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('open'))
+      await vi.waitFor(() => expect((received.filter((m) => m.type === 'session:chrome').at(-1)!.payload as { framePng: string }).framePng).toBe('phone14'))
+      agent.disconnect()
+      browser.close()
+    })
+
+    it('unfolds: sweeps the hinge, waits for the panel, turns nothing, and follows it', async () => {
+      const world = duoWorld()
+      const MockCapture = vi.mocked(ScreenCaptureStreamer)
+      MockCapture.mockClear()
+      // The poll is effectively off: the fold must point the capture and the frame by itself, not leave it to
+      // the next read (2 s in production).
+      const { agent, browser, guest, received } = await bootedDuo({ world, captureHelper: true, chromeLoader: panelChromes(), pollMs: 600_000 })
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('closed'))
+      browser.send(JSON.stringify({ type: 'input:posture', sessionId: agent.sessionId, payload: { postureId: 'open' } }))
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('open'))
+      // Flat, DeviceHub's fully open pose — not its half-open 130°. Mutation: sweep to 130.
+      expect(guest.lines()).toContain('hinge 0 180 800')
+      expect(guest.lines().filter((l) => l.startsWith('orient'))).toEqual([])
+      // Held upright, the unfolded panel shows turned 90 — its native turn, which is how DeviceHub draws it.
+      await vi.waitFor(() => expect(received.filter((m) => m.type === 'session:chrome').at(-1)!.payload).toMatchObject({ framePng: 'phone14', streamRotation: 90 }))
+      const capture = MockCapture.mock.results.at(-1)!.value as { selectPanel: ReturnType<typeof vi.fn> }
+      expect(capture.selectPanel).toHaveBeenLastCalledWith({ width: 2007, height: 2853 })
+      // And back.
+      browser.send(JSON.stringify({ type: 'input:posture', sessionId: agent.sessionId, payload: { postureId: 'closed' } }))
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('closed'))
+      expect(guest.lines()).toContain('hinge 180 0 800')
+      agent.disconnect()
+      browser.close()
+    })
+
+    it('reports where the device really is when a fold does not land', async () => {
+      const world = duoWorld()
+      // A world whose hinge does nothing: the panel never changes, so the fold times out.
+      const stuck = { ...world, onCommand: () => {} }
+      const { agent, browser, received } = await bootedDuo({ world: stuck })
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('closed'))
+      const before = postures(received).length
+      browser.send(JSON.stringify({ type: 'input:posture', sessionId: agent.sessionId, payload: { postureId: 'open' } }))
+      await vi.waitFor(() => expect(postures(received).length).toBeGreaterThan(before), { timeout: 3000 })
+      expect(postures(received).at(-1)?.currentId).toBe('closed')
+      agent.disconnect()
+      browser.close()
+    })
+
+    it('hides the fold control everywhere when the helper is gone for good', async () => {
+      const world = duoWorld()
+      const { agent, browser, guest, received } = await bootedDuo({ world })
+      await vi.waitFor(() => expect(postures(received).at(-1)?.postures).toHaveLength(2))
+      // Three deaths in the window exhaust the respawn budget.
+      for (let n = 1; n <= 3; n++) {
+        await vi.waitFor(() => expect(guest.procs).toHaveLength(n))
+        await guest.ready()
+        const proc = guest.procs[n - 1]
+        proc.stdin.writable = false
+        proc.emit('exit', 1)
+      }
+      await vi.waitFor(() => expect(postures(received).at(-1)).toEqual({ postures: [], currentId: null }))
+      agent.disconnect()
+      browser.close()
+    })
+
+    // The model's frame and a panel's are loaded separately, and a model frame that failed left the session with
+    // no frame for good: the lit panel's was never sent. Mutation: gate the re-send on a loaded frame again.
+    it('sends the lit panel\'s frame when the model\'s did not load', async () => {
+      const loader = { load: vi.fn(async (_type: string, panel?: { chromeId: string }) => (panel ? chromeOf(panel.chromeId.split('.').pop()!) : null)) } as unknown as DeviceChromeLoader
+      const { agent, browser, received } = await bootedDuo({ world: duoWorld(), chromeLoader: loader })
+      await vi.waitFor(() => expect(received.filter((m) => m.type === 'session:chrome').map((m) => (m.payload as { framePng: string }).framePng)).toContain('phone15'))
+      agent.disconnect()
+      browser.close()
+    })
+
+    // A run replays from the same orientation; the single-panel stand-up skips a multi-panel device, so its own
+    // runs it through the helper. Mutation: drop it.
+    it('turns a Duo upright for a run, through its helper', async () => {
+      const world = duoWorld()
+      world.world.held = 'landscapeRight'
+      const { agent, browser, guest, received } = await bootedDuo({ world, chromeLoader: panelChromes(), boot: false })
+      const ok = vi.fn(async () => {})
+      const sim = (agent as unknown as { simctl: Record<string, unknown> }).simctl
+      Object.assign(sim, { uninstallAppForReset: ok, clearAppDataIfInstalled: ok, waitForBootStatus: ok, resetKeychain: ok, resetPrivacy: ok, clearLocation: ok })
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-duo-run', sessionId: agent.sessionId, payload: { deviceId: 'dev-1', runReset: { uninstall: [], clear: [] } } }))
+      await waitForType(browser, 'device:ready')
+      await vi.waitFor(() => expect(world.world.held).toBe('portrait'))
+      expect(guest.lines()).toContain('orient portrait')
+      // And re-described as upright. The re-send after the turn makes it immediate; the panel poll `turnHeld` re-arms
+      // would get there within its interval too, so this holds the end state and not the re-send itself.
+      await vi.waitFor(() => expect((received.filter((m) => m.type === 'session:chrome').at(-1)!.payload as { streamRotation?: number }).streamRotation).toBe(0))
+      agent.disconnect()
+      browser.close()
+    })
+
+    // A newer boot can land while a run's stand-up waits in the rotation queue. The superseded run neither turns nor
+    // goes on to open a stream over the newer boot's. Mutation: drop the bootSeq checks around the turn.
+    it('drops a run\'s stand-up when a newer boot supersedes it while the turn waits', async () => {
+      const world = duoWorld()
+      world.world.held = 'landscapeRight'
+      const { agent, browser, guest } = await bootedDuo({ world, chromeLoader: panelChromes(), boot: false })
+      const ok = vi.fn(async () => {})
+      const sim = (agent as unknown as { simctl: Record<string, unknown> }).simctl
+      Object.assign(sim, { uninstallAppForReset: ok, clearAppDataIfInstalled: ok, waitForBootStatus: ok, resetKeychain: ok, resetPrivacy: ok, clearLocation: ok })
+      let release!: () => void
+      const gate = new Promise<void>((r) => { release = r })
+      void (agent as unknown as { enqueueRotation(id: string, step: () => Promise<void>): Promise<void> }).enqueueRotation('dev-1', () => gate)
+      const superseded = waitForType(browser, 'device:boot-error')
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-run', sessionId: agent.sessionId, payload: { deviceId: 'dev-1', runReset: { uninstall: [], clear: [] } } }))
+      await guest.ready()
+      await new Promise((r) => setTimeout(r, 50))
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-next', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await waitForType(browser, 'device:ready')
+      const live = [...(agent as unknown as { deviceStates: Map<string, { streamWs: unknown }> }).deviceStates.values()][0]!
+      const newer = live.streamWs
+      release()
+      const e = await superseded
+      expect(e['requestId']).toBe('rq-run')
+      await new Promise((r) => setTimeout(r, 50))
+      // `openStreamWs` assigns the state's socket before it awaits, so a superseded boot reaching it took the newer
+      // boot's stream reference — the later bootSeq check answers the request but cannot give the reference back.
+      expect(live.streamWs).toBe(newer)
+      expect(guest.lines()).not.toContain('orient portrait')
+      expect(world.world.held).toBe('landscapeRight')
+      agent.disconnect()
+      browser.close()
+    })
+
+    // The same, one step later: superseded while the turn reads where the device is held, which takes a moment.
+    // Mutation: do not ask again after the read.
+    it('drops a run\'s stand-up when a newer boot supersedes it during the orientation read', async () => {
+      const world = duoWorld()
+      world.world.held = 'landscapeRight'
+      let hold: Promise<void> | null = null
+      let reading = false
+      let releaseRead!: () => void
+      const physical = new PhysicalOrientation({ readOrientation: async () => {
+        if (hold) { const h = hold; hold = null; reading = true; await h }
+        return { result: { deviceOrientation: world.world.held } }
+      } })
+      const { agent, browser, guest } = await bootedDuo({ world, physical, chromeLoader: panelChromes(), boot: false })
+      const ok = vi.fn(async () => {})
+      const sim = (agent as unknown as { simctl: Record<string, unknown> }).simctl
+      Object.assign(sim, { uninstallAppForReset: ok, clearAppDataIfInstalled: ok, waitForBootStatus: ok, resetKeychain: ok, resetPrivacy: ok, clearLocation: ok })
+      let releaseQueue!: () => void
+      const queued = new Promise<void>((r) => { releaseQueue = r })
+      void (agent as unknown as { enqueueRotation(id: string, step: () => Promise<void>): Promise<void> }).enqueueRotation('dev-1', () => queued)
+      const superseded = waitForType(browser, 'device:boot-error')
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-run', sessionId: agent.sessionId, payload: { deviceId: 'dev-1', runReset: { uninstall: [], clear: [] } } }))
+      await guest.ready()
+      await new Promise((r) => setTimeout(r, 50))
+      hold = new Promise<void>((r) => { releaseRead = r })
+      releaseQueue()
+      await vi.waitFor(() => expect(reading).toBe(true))
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-next', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await waitForType(browser, 'device:ready')
+      releaseRead()
+      expect((await superseded)['requestId']).toBe('rq-run')
+      await new Promise((r) => setTimeout(r, 50))
+      expect(guest.lines()).not.toContain('orient portrait')
+      agent.disconnect()
+      browser.close()
+    })
+
+    it('follows a fold made outside tapflow', async () => {
+      const world = duoWorld()
+      const { agent, browser, received } = await bootedDuo({ world, chromeLoader: panelChromes() })
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('closed'))
+      world.world.open = true // DeviceHub's hinge
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('open'))
+      await vi.waitFor(() => expect((received.filter((m) => m.type === 'session:chrome').at(-1)!.payload as { framePng: string }).framePng).toBe('phone14'))
+      agent.disconnect()
+      browser.close()
+    })
+
+    // devicectl costs ~0.2 s of CPU a read, so a device left alone is read slowly — and a fold made outside
+    // tapflow, seen at the next slow read, brings the fast poll back for the next one.
+    // Mutations: never slow down; never come back; not count a change seen by the poll as activity.
+    it('reads a device left alone slowly, and quickly again once it moves', async () => {
+      const world = duoWorld()
+      const { agent, browser, received } = await bootedDuo({ world, chromeLoader: panelChromes(), pollMs: 50, idlePollMs: 1_000, quietMs: 300 })
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('closed'))
+      const readsIn = async (ms: number) => { const from = world.world.reads; await new Promise((r) => setTimeout(r, ms)); return world.world.reads - from }
+      await new Promise((r) => setTimeout(r, 500))
+      // Fast, that is ~16 reads.
+      expect(await readsIn(800)).toBeLessThanOrEqual(3)
+      world.world.open = true
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('open'), { timeout: 3_000 })
+      // Slow, at most one.
+      expect(await readsIn(250)).toBeGreaterThanOrEqual(3)
+      agent.disconnect()
+      browser.close()
+    })
+
+    // A fold or a turn sent from tapflow is someone at the device: the poll is fast again at once, not after
+    // the slow wait already scheduled. Mutations: drop either one's activity mark; keep the scheduled wait.
+    it.each([
+      ['fold', { type: 'input:posture', payload: { postureId: 'open' } }],
+      ['turn', { type: 'input:rotate', payload: { direction: 'clockwise' } }],
+    ] as const)('reads quickly again after a %s sent from tapflow', async (name, msg) => {
+      const world = duoWorld()
+      const { agent, browser, received } = await bootedDuo({ world, chromeLoader: panelChromes(), pollMs: 50, idlePollMs: 60_000, quietMs: 300 })
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('closed'))
+      await new Promise((r) => setTimeout(r, 500))
+      browser.send(JSON.stringify({ ...msg, sessionId: agent.sessionId }))
+      if (name === 'fold') await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('open'))
+      else await vi.waitFor(() => expect((received.filter((m) => m.type === 'session:chrome').at(-1)!.payload as { streamRotation?: number }).streamRotation).toBe(90))
+      const from = world.world.reads
+      await new Promise((r) => setTimeout(r, 400))
+      // Fast, that is ~8; on the slow wait, none.
+      expect(world.world.reads - from).toBeGreaterThanOrEqual(3)
+      agent.disconnect()
+      browser.close()
+    })
+
+    // A Duo coming up from an erase can light its unfolded panel for a few seconds and go back to its cover
+    // (measured, PANEL_HOLD_MS); followed, the viewer swapped to a dark panel and back. The test above is the
+    // other half: a fold that holds is still followed. Mutation: follow every reading.
+    it('does not follow a panel lit only for a moment', async () => {
+      const world = duoWorld()
+      const { agent, browser, received } = await bootedDuo({ world, chromeLoader: panelChromes() })
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('closed'))
+      const chromes = () => received.filter((m) => m.type === 'session:chrome').map((m) => (m.payload as { framePng: string }).framePng)
+      const before = chromes().length
+      world.world.open = true
+      await new Promise((r) => setTimeout(r, 150))
+      world.world.open = false
+      await new Promise((r) => setTimeout(r, 600))
+      expect(chromes().slice(before)).not.toContain('phone14')
+      expect(postures(received).map((p) => p.currentId)).not.toContain('open')
+      agent.disconnect()
+      browser.close()
+    })
+
+    // DeviceHub's rotate-right: a quarter turn from the way the device is read to be held, on either panel.
+    // Mutations: turn from a remembered orientation; skip the cover; send the target's landscape when one is met.
+    it('turns the device a quarter clockwise from where it is held, on either panel, and waits for it to land', async () => {
+      const world = duoWorld()
+      const { agent, browser, received } = await bootedDuo({ world, chromeLoader: panelChromes() })
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('closed'))
+      const lastRotation = () => (received.filter((m) => m.type === 'session:chrome').at(-1)!.payload as { streamRotation?: number }).streamRotation
+      const clockwise = () => browser.send(JSON.stringify({ type: 'input:rotate', sessionId: agent.sessionId, payload: { direction: 'clockwise' } }))
+      await vi.waitFor(() => expect(lastRotation()).toBe(0))
+      clockwise()
+      await vi.waitFor(() => expect(lastRotation()).toBe(90))
+      expect(world.world.held).toBe('landscapeRight')
+      // Turned outside tapflow (DeviceHub) — the next quarter starts from there, not from what was sent.
+      world.world.held = 'portraitUpsideDown'
+      await vi.waitFor(() => expect(lastRotation()).toBe(180))
+      clockwise()
+      await vi.waitFor(() => expect(world.world.held).toBe('landscapeLeft'))
+      await vi.waitFor(() => expect(lastRotation()).toBe(270))
+      // Unfolded, the same hold shows the panel's native turn on top.
+      browser.send(JSON.stringify({ type: 'input:posture', sessionId: agent.sessionId, payload: { postureId: 'open' } }))
+      await vi.waitFor(() => expect(lastRotation()).toBe(0))
+      browser.send(JSON.stringify({ type: 'input:rotate', sessionId: agent.sessionId, payload: { direction: 'counterclockwise' } }))
+      await vi.waitFor(() => expect(world.world.held).toBe('portraitUpsideDown'))
+      await vi.waitFor(() => expect(lastRotation()).toBe(270))
+      agent.disconnect()
+      browser.close()
+    })
+
+    // Mutation: turn from the last reading instead of a fresh one. With the poll off, a turn made in DeviceHub
+    // is only learned by reading at the press.
+    it('reads the way the device is held at the press, not between polls', async () => {
+      const world = duoWorld()
+      const { agent, browser, received } = await bootedDuo({ world, chromeLoader: panelChromes(), pollMs: 600_000 })
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('closed'))
+      world.world.held = 'landscapeLeft'
+      browser.send(JSON.stringify({ type: 'input:rotate', sessionId: agent.sessionId, payload: { direction: 'clockwise' } }))
+      // A quarter clockwise from landscapeLeft is portrait; from the stale portrait it would be landscapeRight.
+      await vi.waitFor(() => expect(world.world.held).toBe('portrait'))
+      agent.disconnect()
+      browser.close()
+    })
+
+    it('takes an older viewer\'s target: either landscape meets landscape, portrait means upright', async () => {
+      const world = duoWorld()
+      world.world.held = 'landscapeLeft'
+      const { agent, browser, guest, received } = await bootedDuo({ world, chromeLoader: panelChromes() })
+      await vi.waitFor(() => expect(postures(received).at(-1)?.currentId).toBe('closed'))
+      const orients = () => guest.lines().filter((l) => l.startsWith('orient'))
+      browser.send(JSON.stringify({ type: 'input:rotate', sessionId: agent.sessionId, payload: { orientation: 'landscape' } }))
+      await new Promise((r) => setTimeout(r, 150))
+      expect(orients()).toEqual([])
+      browser.send(JSON.stringify({ type: 'input:rotate', sessionId: agent.sessionId, payload: { orientation: 'portrait' } }))
+      await vi.waitFor(() => expect(world.world.held).toBe('portrait'))
+      // Already upright: nothing is sent.
+      browser.send(JSON.stringify({ type: 'input:rotate', sessionId: agent.sessionId, payload: { orientation: 'portrait' } }))
+      browser.send(JSON.stringify({ type: 'input:rotate', sessionId: agent.sessionId, payload: { orientation: 'landscape' } }))
+      await vi.waitFor(() => expect(world.world.held).toBe('landscapeRight'))
+      expect(orients()).toEqual(['orient portrait', 'orient landscape-right'])
+      agent.disconnect()
+      browser.close()
+    })
+
+    it('fails the boot with the reason when the runtime refuses the helper, and shuts down only a device it brought up', async () => {
+      for (const booted of [false, true]) {
+        const { agent, browser, simctl } = await bootedDuo({ fatal: 'HIDVirtualEventService missing', booted })
+        const err = waitForType(browser, 'device:boot-error')
+        browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-duo-fatal', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+        expect(String((await err).message)).toContain('HIDVirtualEventService missing')
+        if (booted) expect(simctl.shutdown).not.toHaveBeenCalled()
+        else expect(simctl.shutdown).toHaveBeenCalledWith('dev-1')
+        agent.disconnect()
+        browser.close()
+      }
+    })
+
+    // A helper that never says `fatal` is relaunched for ever, which a boot cannot wait out. Mutation: wait on
+    // `whenReady` alone — the boot never answers.
+    it('fails a boot whose helper is never ready, and shuts down only a device it brought up', async () => {
+      const { agent, browser, simctl } = await bootedDuo({ silent: true, booted: false, boot: false, helperBootReadyMs: 300 })
+      const err = waitForType(browser, 'device:boot-error')
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-duo-silent', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      expect(String((await err).message)).toContain('not ready within 0.3s')
+      expect(simctl.shutdown).toHaveBeenCalledWith('dev-1')
+      agent.disconnect()
+      browser.close()
+    })
+
+    // Quitting DeviceHub shuts every simulator down under tapflow, and the helper serving the old boot stayed
+    // registered: the next boot found it, waited on it, and started from the panel lit before. Mutation: drop
+    // the stop for a cold boot — the second boot spawns nothing.
+    it('gives a device shut down outside tapflow a new helper when it boots again', async () => {
+      const { agent, browser, guest, simctl } = await bootedDuo()
+      await guest.ready()
+      ;(simctl.listDevices as ReturnType<typeof vi.fn>).mockResolvedValue([
+        { id: 'dev-1', name: 'iPhone 15', platform: 'ios', status: 'shutdown', osVersion: 'iOS 27.1', typeId: 'type-iphone-15' },
+      ])
+      const ready = waitForType(browser, 'device:ready')
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-duo-again', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await ready
+      expect(guest.procs[0].stdin.end).toHaveBeenCalled()
+      expect(guest.native.spawn).toHaveBeenCalledTimes(2)
+      agent.disconnect()
+      browser.close()
+    })
+
+    // A socket closing under a boot builds no channel, so there is no helper to wait on; that is not the helper
+    // refusing, and a cold device it brought up is not shut down for it. Mutation: treat no helper as a refusal.
+    it('does not shut a device down when the relay socket closed before the helper started', async () => {
+      const { agent, browser, simctl } = await bootedDuo({ booted: false, boot: false })
+      const ws = (agent as unknown as { ws: WebSocket }).ws
+      // Closing once the boot is under way — past the entry guard, before the chrome is sent.
+      ;(simctl.boot as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+        Object.defineProperty(ws, 'readyState', { get: () => WebSocket.CLOSING, configurable: true })
+      })
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-duo-closing', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await vi.waitFor(() => expect(simctl.boot).toHaveBeenCalled())
+      await new Promise((r) => setTimeout(r, 300))
+      expect(simctl.shutdown).not.toHaveBeenCalled()
+      delete (ws as unknown as Record<string, unknown>).readyState
+      agent.disconnect()
+      browser.close()
+    })
+
+    it('does not offer a multi-panel device this Mac cannot drive, and still offers the rest', async () => {
+      const guest = guestNative({ unavailable: 'devicectl was not found' })
+      const simctl = duoSimctl()
+      ;(simctl.listDevices as ReturnType<typeof vi.fn>).mockResolvedValue([
+        { id: 'dev-1', name: 'iPhone Duo', platform: 'ios', status: 'booted', osVersion: 'iOS 27.1', typeId: 'type-iphone-15' },
+        { id: 'dev-2', name: 'iPhone 17', platform: 'ios', status: 'booted', osVersion: 'iOS 27.0', typeId: 'type-single' },
+      ])
+      const sent: unknown[] = []
+      const agent = new IOSAgent({ intervalMs: 50, guestHelperNative: guest.native, panelState: folded() }, simctl)
+      const internal = agent as unknown as { sendOn(ws: unknown, m: unknown): void }
+      const orig = internal.sendOn.bind(agent)
+      internal.sendOn = (ws, m) => { sent.push(m); orig(ws, m) }
+      await agent.connect(`ws://localhost:${port}`)
+      const register = sent.find((m) => (m as { type: string }).type === 'agent:register') as { devices: Array<{ id: string }> }
+      expect(register.devices.map((d) => d.id)).toEqual(['dev-2'])
+      agent.disconnect()
+    })
+
+    it('leaves a single-panel device on the Indigo path and starts no helper', async () => {
+      const { agent, browser, guest, received } = await bootedDuo({ panels: 1, chromeLoader: panelChromes() })
+      await vi.waitFor(() => expect(MockTouchHelper).toHaveBeenCalled())
+      expect(guest.native.spawn).not.toHaveBeenCalled()
+      const chrome = received.find((m) => m.type === 'session:chrome')?.payload as { framePng: string }
+      expect(chrome.framePng).toBe('model')
+      // Its turn is the one it is held at — upright, stood up on this first boot (no devicectl under vitest).
+      expect((chrome as { streamRotation?: number }).streamRotation).toBe(0)
       agent.disconnect()
       browser.close()
     })
@@ -1353,6 +2261,39 @@ describe('IOSAgent', () => {
       const ready = await readyPromise
       expect((ready.payload as { deviceId: string }).deviceId).toBe('dev-1')
       expect(simctl.boot).toHaveBeenCalledWith('dev-1')
+
+      agent.disconnect()
+      browser.close()
+    })
+
+    // The relay's boot gate charges a boot by this (L2 admission plan, S2): a device found already
+    // running costs the host nothing, one this boot brings up costs it 30-90 s of memory pressure.
+    // `unknown` is a device mid-transition, which is paying that cost now; Full reset shuts the device
+    // down itself, so it is cold whatever the list said.
+    it.each([
+      { status: false, resetMode: undefined, cold: true },
+      { status: true, resetMode: undefined, cold: false },
+      { status: 'unknown', resetMode: undefined, cold: true },
+      { status: true, resetMode: 'full-erase', cold: true },
+      { status: true, resetMode: 'app-only', cold: false },
+    ] as const)('reports cold=$cold on device:ready for booted=$status, resetMode=$resetMode', async ({ status, resetMode, cold }) => {
+      const agent = new IOSAgent({ intervalMs: 50 }, mockSimctl(status))
+      await agent.connect(`ws://localhost:${port}`)
+
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      await waitForOpen(browser)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+      await waitForType(browser, 'session:joined')
+
+      const readyPromise = waitForType(browser, 'device:ready')
+      browser.send(JSON.stringify({
+        type: 'device:boot',
+        requestId: 'rq-cold',
+        sessionId: agent.sessionId,
+        payload: { deviceId: 'dev-1', ...(resetMode ? { resetMode } : {}) },
+      }))
+      const ready = await readyPromise
+      expect((ready.payload as { cold?: boolean }).cold).toBe(cold)
 
       agent.disconnect()
       browser.close()
@@ -2232,7 +3173,50 @@ describe('IOSAgent', () => {
         })
         await vi.waitFor(() => expect(simctl.launchApp).toHaveBeenCalled())
 
-        expect(simctl.launchApp).toHaveBeenCalledWith('dev-1', 'com.example.app')
+        expect(simctl.launchApp).toHaveBeenCalledWith('dev-1', 'com.example.app', undefined)
+
+        agent.disconnect(); browser.close()
+      })
+
+      // #1047. The wire handler calls simctl itself rather than `DeviceAgent.launchApp`, so the frame is what is tested.
+      it('launch passes arguments and env through and reports their names, never their values', async () => {
+        const { simctl, agent, browser } = await bootedAgent()
+
+        const done = waitForType(browser, 'app:launch-done')
+        deliver(agent, {
+          type: 'app:launch', requestId: 'rq-opt', sessionId: agent.sessionId,
+          payload: { bundleId: 'com.example.app', arguments: { FIRDebugEnabled: true }, env: { API_TOKEN: 'secret' } },
+        })
+        const msg = await done
+        expect(simctl.launchApp).toHaveBeenCalledWith('dev-1', 'com.example.app', { arguments: { FIRDebugEnabled: true }, env: { API_TOKEN: 'secret' } })
+        expect(msg['applied']).toEqual({ arguments: ['FIRDebugEnabled'], env: ['API_TOKEN'] })
+        expect(JSON.stringify(msg)).not.toContain('secret')
+
+        agent.disconnect(); browser.close()
+      })
+
+      it('launch with empty option maps is a plain launch, with no applied keys', async () => {
+        const { simctl, agent, browser } = await bootedAgent()
+
+        const done = waitForType(browser, 'app:launch-done')
+        deliver(agent, { type: 'app:launch', requestId: 'rq-empty', sessionId: agent.sessionId, payload: { bundleId: 'com.example.app', arguments: {}, env: {} } })
+        expect((await done)['applied']).toBeUndefined()
+        expect(simctl.launchApp).toHaveBeenCalledWith('dev-1', 'com.example.app', undefined)
+
+        agent.disconnect(); browser.close()
+      })
+
+      // The relay checks with the same function, but a relay of another version may check less, and this is the last
+      // door before a command line.
+      it('launch refuses options the shared check refuses, without launching', async () => {
+        const { simctl, agent, browser } = await bootedAgent()
+
+        const err = waitForType(browser, 'app:launch-error')
+        deliver(agent, { type: 'app:launch', requestId: 'rq-bad', sessionId: agent.sessionId, payload: { bundleId: 'com.example.app', env: { TAPFLOW_TARGET_BUNDLE: '' } } })
+        const msg = await err
+        expect(msg['requestId']).toBe('rq-bad')
+        expect(msg['message']).toMatch(/reserved/)
+        expect(simctl.launchApp).not.toHaveBeenCalled()
 
         agent.disconnect(); browser.close()
       })
@@ -3321,10 +4305,12 @@ describe('IOSAgent', () => {
   describe('input:rotate handler (#910)', () => {
     beforeEach(() => { MockTouchHelper.mockClear() })
 
+    // A frame to re-send: under vitest the real loader finds no chrome, and a session with no frame gets no turn.
+    const frameLoader = () => ({ load: vi.fn(async () => ({ framePng: 'f', compositeWidth: 100, compositeHeight: 200, buttons: [] })) }) as unknown as DeviceChromeLoader
     async function setupSession(sim = mockSimctl(true)) {
       const browser = new WebSocket(`ws://localhost:${port}`)
       await waitForOpen(browser)
-      const agent = new IOSAgent({ intervalMs: 50 }, sim)
+      const agent = new IOSAgent({ intervalMs: 50, chromeLoader: frameLoader() }, sim)
       await agent.connect(`ws://localhost:${port}`)
       browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
       await waitForType(browser, 'session:joined')
@@ -3358,13 +4344,15 @@ describe('IOSAgent', () => {
       agent.disconnect(); browser.close()
     })
 
-    // Mutation: ignore the payload. The second `landscape` toggles back to portrait.
+    // An older dashboard draws landscape as 270, which is the helper's `landscapeRight` (UIInterface names). A
+    // second `landscape` is met already and sends nothing. Mutation: ignore the payload — the second toggles back.
     it('goes to the target it is given, however often', async () => {
       const { browser, agent, sim } = await setupSession()
       vi.mocked(sim.rotate).mockClear()
       rotate(browser, agent, 'landscape'); rotate(browser, agent, 'landscape'); rotate(browser, agent, 'portrait')
-      await vi.waitFor(() => expect(sim.rotate).toHaveBeenCalledTimes(3), { timeout: 1000 })
-      expect(targets(sim)).toEqual(['landscapeRight', 'landscapeRight', 'portrait'])
+      await vi.waitFor(() => expect(sim.rotate).toHaveBeenCalledTimes(2), { timeout: 1000 })
+      await new Promise((r) => setTimeout(r, 30))
+      expect(targets(sim)).toEqual(['landscapeRight', 'portrait'])
       agent.disconnect(); browser.close()
     })
 
@@ -3393,6 +4381,146 @@ describe('IOSAgent', () => {
       release()
       await vi.waitFor(() => expect(sim.rotate).toHaveBeenCalledTimes(2), { timeout: 1000 })
       expect(targets(sim)).toEqual(['landscapeRight', 'portrait'])
+      agent.disconnect(); browser.close()
+    })
+
+    // ── The physical model (four-way rotation) ──
+    const chromeTurns = (browser: WebSocket) => {
+      const turns: Array<number | undefined> = []
+      browser.on('message', (d, isBinary) => {
+        if (isBinary) return
+        try { const m = JSON.parse(String(d)); if (m.type === 'session:chrome') turns.push(m.payload.streamRotation) } catch { /* not ours */ }
+      })
+      return turns
+    }
+    const turn = (browser: WebSocket, agent: IOSAgent, direction: 'clockwise' | 'counterclockwise' = 'clockwise') =>
+      browser.send(JSON.stringify({ type: 'input:rotate', sessionId: agent.sessionId, payload: { direction } }))
+
+    // A quarter clockwise from where it is held, four times round; Purple takes UIInterface names, so the
+    // device's landscapeRight (90) is the helper's `landscapeLeft`. Mutation: send the device's own names.
+    it('turns a quarter clockwise each time, and reports the turn it is held at', async () => {
+      const { browser, agent, sim } = await setupSession()
+      const turns = chromeTurns(browser)
+      vi.mocked(sim.rotate).mockClear()
+      for (let i = 0; i < 4; i++) turn(browser, agent)
+      await vi.waitFor(() => expect(turns).toEqual([90, 180, 270, 0]), { timeout: 2000 })
+      expect(targets(sim)).toEqual(['landscapeLeft', 'portraitUpsideDown', 'landscapeRight', 'portrait'])
+      agent.disconnect(); browser.close()
+    })
+
+    // An older dashboard draws landscape as 270: from the other landscape it must turn, or it shows upside down.
+    // Mutation: meet `landscape` with either landscape.
+    it('takes an older viewer\'s landscape to the one it draws', async () => {
+      const { browser, agent, sim } = await setupSession()
+      turn(browser, agent) // held at 90
+      await vi.waitFor(() => expect(sim.rotate).toHaveBeenCalledWith('dev-1', 'landscapeLeft'))
+      vi.mocked(sim.rotate).mockClear()
+      rotate(browser, agent, 'landscape')
+      await vi.waitFor(() => expect(targets(sim)).toEqual(['landscapeRight']))
+      agent.disconnect(); browser.close()
+    })
+
+    // The orientation is the device's: a reload or a second viewer joins it where it is rather than standing it
+    // up under the first. A relay re-register builds every session's state afresh (`initDeviceStates`), which is
+    // what a second session would have — this suite cannot hold two sessions on one device. Mutations: keep the
+    // memory per session (`DeviceState`); stand it up on every boot.
+    it('keeps a device where it is held when a session joins it afresh', async () => {
+      const { browser, agent, sim } = await setupSession()
+      turn(browser, agent)
+      await vi.waitFor(() => expect(sim.rotate).toHaveBeenCalledWith('dev-1', 'landscapeLeft'))
+      vi.mocked(sim.rotate).mockClear()
+      // As a relay loss does: the old state is cleaned up first (its audio poll would otherwise outlive the test),
+      // then the re-register builds a fresh one.
+      const inner = agent as unknown as {
+        deviceStates: Map<string, unknown>
+        cleanupDeviceState(state: unknown): void
+        initDeviceStates(s: Array<{ deviceId: string; sessionId: string }>): void
+      }
+      for (const state of inner.deviceStates.values()) inner.cleanupDeviceState(state)
+      inner.initDeviceStates([{ deviceId: 'dev-1', sessionId: agent.sessionId! }])
+      const turns = chromeTurns(browser)
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-910-again', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await waitForType(browser, 'device:ready')
+      await vi.waitFor(() => expect(turns.at(-1)).toBe(90))
+      expect(sim.rotate).not.toHaveBeenCalled()
+      agent.disconnect(); browser.close()
+    })
+
+    // A device this boot brings up starts from nothing — what was remembered described the boot before.
+    // Mutation: keep the memory across a cold boot.
+    it('stands up a device it boots, whatever it remembered', async () => {
+      const sim = mockSimctl(true)
+      const { browser, agent } = await setupSession(sim)
+      turn(browser, agent)
+      await vi.waitFor(() => expect(sim.rotate).toHaveBeenCalledWith('dev-1', 'landscapeLeft'))
+      vi.mocked(sim.rotate).mockClear()
+      vi.mocked(sim.listDevices).mockResolvedValue([{ id: 'dev-1', name: 'iPhone 15', platform: 'ios', status: 'shutdown', osVersion: 'iOS 18.3', typeId: 'type-iphone-15' }])
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-910-cold', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await waitForType(browser, 'device:ready')
+      expect(targets(sim)).toEqual(['portrait'])
+      agent.disconnect(); browser.close()
+    })
+
+    // A flow replays from the same orientation whatever a person left the device in. Mutation: drop `runReset`
+    // from the stand-up condition.
+    it('stands the device up for a run, wherever it was left', async () => {
+      const sim = mockSimctl(true)
+      // A run's reset steps; their outcome is not what this test is about.
+      const ok = vi.fn(async () => {})
+      Object.assign(sim, { uninstallAppForReset: ok, clearAppDataIfInstalled: ok, waitForBootStatus: ok, resetKeychain: ok, resetPrivacy: ok, clearLocation: ok })
+      const { browser, agent } = await setupSession(sim)
+      turn(browser, agent)
+      await vi.waitFor(() => expect(sim.rotate).toHaveBeenCalledWith('dev-1', 'landscapeLeft'))
+      vi.mocked(sim.rotate).mockClear()
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-910-run', sessionId: agent.sessionId, payload: { deviceId: 'dev-1', runReset: { uninstall: [], clear: [] } } }))
+      await waitForType(browser, 'device:ready')
+      expect(targets(sim)).toEqual(['portrait'])
+      agent.disconnect(); browser.close()
+    })
+
+    // A session whose frame did not load is sent no turn, and its viewer draws the device upright — so the
+    // device is stood up for it. Mutation: drop the frameless stand-up.
+    it('stands the device up for a session that has no frame to carry the turn', async () => {
+      const sim = mockSimctl(true)
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      await waitForOpen(browser)
+      // No chrome loader injected: under vitest the real one finds no frame.
+      const agent = new IOSAgent({ intervalMs: 50 }, sim)
+      await agent.connect(`ws://localhost:${port}`)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+      await waitForType(browser, 'session:joined')
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-910-nf1', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await waitForType(browser, 'device:ready')
+      turn(browser, agent)
+      await vi.waitFor(() => expect(sim.rotate).toHaveBeenCalledWith('dev-1', 'landscapeLeft'))
+      vi.mocked(sim.rotate).mockClear()
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-910-nf2', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await waitForType(browser, 'device:ready')
+      await vi.waitFor(() => expect(targets(sim)).toEqual(['portrait']))
+      agent.disconnect(); browser.close()
+    })
+
+    // On an Xcode 27 host the device says where it is held: it is reported as it is, never stood up, and a
+    // turn starts from a fresh reading. Mutation: stand it up anyway; turn from the memory.
+    it('reports and turns from what devicectl reads, where it can', async () => {
+      let held = 'landscapeRight'
+      const sim = mockSimctl(true)
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      await waitForOpen(browser)
+      const turns = chromeTurns(browser)
+      const agent = new IOSAgent({ intervalMs: 50, chromeLoader: frameLoader(), physicalOrientation: new PhysicalOrientation({ readOrientation: async () => ({ result: { deviceOrientation: held } }) }) }, sim)
+      await agent.connect(`ws://localhost:${port}`)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+      await waitForType(browser, 'session:joined')
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-910-read', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await waitForType(browser, 'device:ready')
+      await vi.waitFor(() => expect(turns.at(-1)).toBe(90))
+      expect(sim.rotate).not.toHaveBeenCalled()
+      held = 'portraitUpsideDown' // turned in DeviceHub
+      vi.mocked(sim.rotate).mockImplementation(async (_u, arg) => { held = arg === 'landscapeRight' ? 'landscapeLeft' : arg })
+      turn(browser, agent)
+      await vi.waitFor(() => expect(turns.at(-1)).toBe(270))
+      expect(targets(sim)).toEqual(['landscapeRight'])
       agent.disconnect(); browser.close()
     })
 
@@ -3737,6 +4865,174 @@ describe('IOSAgent', () => {
       agent.disconnect()
       expect(instance.stop).toHaveBeenCalled()
       browser.close()
+    })
+
+    // `tapflow flow run` and the MCP server send `device:boot` for a device that is already running, on
+    // every run. Each boot used to stand up a new capture over the old one: an orphaned audiotap-helper
+    // and one more 1.5s poll per run.
+    it('re-booting a running device stops the previous capture and leaves one audio poll', async () => {
+      const setSpy = vi.spyOn(globalThis, 'setInterval')
+      const clearSpy = vi.spyOn(globalThis, 'clearInterval')
+      let session: { agent: IOSAgent; browser: WebSocket } | undefined
+      try {
+        session = await bootSession()
+        const { agent, browser } = session
+        await vi.waitFor(() => expect(mockLaunchAudioHelper).toHaveBeenCalledTimes(1))
+        const first = MockAudioStreamer.mock.results[0].value as { stop: ReturnType<typeof vi.fn> }
+        const audioPolls = () => setSpy.mock.results
+          .filter((_, i) => setSpy.mock.calls[i][1] === 1500)
+          .map((r) => r.value as ReturnType<typeof setInterval>)
+        expect(audioPolls()).toHaveLength(1)
+        const firstPoll = audioPolls()[0]
+        expect(first.stop).not.toHaveBeenCalled()
+
+        browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-reboot', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+        await waitForType(browser, 'device:ready')
+        await vi.waitFor(() => expect(mockLaunchAudioHelper).toHaveBeenCalledTimes(2))
+
+        expect(first.stop).toHaveBeenCalled()
+        expect(clearSpy).toHaveBeenCalledWith(firstPoll)
+        const live = audioPolls().filter((h) => !clearSpy.mock.calls.some(([c]) => c === h))
+        expect(live).toHaveLength(1)
+        const second = MockAudioStreamer.mock.results[1].value as { stop: ReturnType<typeof vi.fn> }
+        expect(second.stop).not.toHaveBeenCalled()
+      } finally {
+        session?.agent.disconnect()
+        session?.browser.close()
+        setSpy.mockRestore()
+        clearSpy.mockRestore()
+      }
+    })
+
+    // The sim's process tree and volume are read asynchronously now (`ps` held the event loop ~40 ms every
+    // 1.5 s, which a drag showed as a hitch), so a read can land after the capture it was for has stopped.
+    describe('reads that land after the capture stopped', () => {
+      const mockEnumerate = vi.mocked(enumerateSimPids)
+      const held = () => {
+        let release!: (pids: number[]) => void
+        const promise = new Promise<number[]>((r) => { release = r })
+        return { promise, release }
+      }
+      beforeEach(() => mockEnumerate.mockClear())
+      afterEach(() => { mockEnumerate.mockReset(); mockEnumerate.mockImplementation(() => Promise.resolve([101, 102, 103])) })
+
+      it('launches no helper for a capture stopped while its first read was in flight', async () => {
+        const first = held()
+        mockEnumerate.mockImplementationOnce(() => first.promise)
+        const { agent, browser } = await bootSession()
+        await vi.waitFor(() => expect(mockEnumerate).toHaveBeenCalledTimes(1))
+        agent.disconnect()
+        first.release([101, 102, 103])
+        await new Promise((r) => setTimeout(r, 30))
+        expect(mockLaunchAudioHelper).not.toHaveBeenCalled()
+        browser.close()
+      })
+
+      it('polls one read at a time, and hands a live capture the new pids when the read lands', async () => {
+        const poll = held()
+        mockEnumerate
+          .mockImplementationOnce(() => Promise.resolve([101, 102, 103]))
+          .mockImplementationOnce(() => poll.promise)
+        const { agent, browser } = await bootSession()
+        await vi.waitFor(() => expect(mockLaunchAudioHelper).toHaveBeenCalledTimes(1))
+        await vi.waitFor(() => expect(mockEnumerate).toHaveBeenCalledTimes(2), { timeout: 3_000 })
+        // A whole poll interval passes with that read still out: no second read is stacked on it.
+        await new Promise((r) => setTimeout(r, 1_700))
+        expect(mockEnumerate).toHaveBeenCalledTimes(2)
+        const capture = MockAudioStreamer.mock.results[0].value as { updatePids: ReturnType<typeof vi.fn> }
+        poll.release([101, 102, 103, 104])
+        await vi.waitFor(() => expect(capture.updatePids).toHaveBeenCalledWith([101, 102, 103, 104]))
+        // And the poll after it runs again.
+        await vi.waitFor(() => expect(mockEnumerate).toHaveBeenCalledTimes(3), { timeout: 3_000 })
+        agent.disconnect(); browser.close()
+      }, 10_000)
+
+      it('does not hand a stopped capture the pids of a poll that was in flight', async () => {
+        const poll = held()
+        mockEnumerate
+          .mockImplementationOnce(() => Promise.resolve([101, 102, 103]))
+          .mockImplementationOnce(() => poll.promise)
+        const { agent, browser } = await bootSession()
+        await vi.waitFor(() => expect(mockEnumerate).toHaveBeenCalledTimes(2), { timeout: 3_000 })
+        const capture = MockAudioStreamer.mock.results[0].value as { updatePids: ReturnType<typeof vi.fn> }
+        agent.disconnect()
+        poll.release([101, 102, 103, 104])
+        await new Promise((r) => setTimeout(r, 30))
+        expect(capture.updatePids).not.toHaveBeenCalled()
+        browser.close()
+      }, 10_000)
+    })
+  })
+
+  // The two memory reads run off the event loop now (they held it 4 ms in a built agent and ~200 ms under tsx,
+  // every 5 s), so a sample can land after its socket closed, or while the next tick is due.
+  describe('resource reports (agent:resources)', () => {
+    type Sampler = { getMemoryUsage: () => Promise<{ memUsedMB: number; memTotalMB: number }>; getMemoryPressure: () => Promise<undefined> }
+    type Internals = { resources: Sampler; reportResources: () => Promise<void>; sendOn: (ws: unknown, msg: { type: string }) => void }
+    function holdSamples(agent: IOSAgent) {
+      const internals = agent as unknown as Internals
+      const releases: Array<() => void> = []
+      internals.resources.getMemoryUsage = () => new Promise((r) => { releases.push(() => r({ memUsedMB: 1, memTotalMB: 2 })) })
+      internals.resources.getMemoryPressure = () => Promise.resolve(undefined)
+      const sendOn = vi.spyOn(internals, 'sendOn')
+      const reports = () => sendOn.mock.calls.filter(([, msg]) => msg.type === 'agent:resources').length
+      return { internals, releases, reports }
+    }
+
+    it('sends nothing for a sample that lands after its socket closed', async () => {
+      const agent = new IOSAgent({ intervalMs: 50 }, mockSimctl())
+      const { releases, reports } = holdSamples(agent)
+      await agent.connect(`ws://localhost:${port}`)
+      await vi.waitFor(() => expect(releases).toHaveLength(1))
+      agent.disconnect()
+      releases[0]()
+      await new Promise((r) => setTimeout(r, 30))
+      expect(reports()).toBe(0)
+    })
+
+    it('sends a sample that lands while its socket is open', async () => {
+      const agent = new IOSAgent({ intervalMs: 50 }, mockSimctl())
+      const { releases, reports } = holdSamples(agent)
+      await agent.connect(`ws://localhost:${port}`)
+      await vi.waitFor(() => expect(releases).toHaveLength(1))
+      releases[0]()
+      await vi.waitFor(() => expect(reports()).toBe(1))
+      agent.disconnect()
+    })
+
+    it('takes one sample at a time, and the next once it lands', async () => {
+      const agent = new IOSAgent({ intervalMs: 50 }, mockSimctl())
+      const { internals, releases, reports } = holdSamples(agent)
+      await agent.connect(`ws://localhost:${port}`) // its own report is the one in flight
+      await vi.waitFor(() => expect(releases).toHaveLength(1))
+      await internals.reportResources()
+      expect(releases).toHaveLength(1)
+      releases[0]()
+      await vi.waitFor(() => expect(reports()).toBe(1))
+      void internals.reportResources()
+      expect(releases).toHaveLength(2)
+      releases[1]()
+      await vi.waitFor(() => expect(reports()).toBe(2))
+      agent.disconnect()
+    })
+
+    it('reports on a new socket while the old socket\'s sample is still out, and leaves the new one in charge', async () => {
+      const agent = new IOSAgent({ intervalMs: 50 }, mockSimctl())
+      const { internals, releases, reports } = holdSamples(agent)
+      await agent.connect(`ws://localhost:${port}`)
+      await vi.waitFor(() => expect(releases).toHaveLength(1))
+      agent.disconnect()
+      await agent.connect(`ws://localhost:${port}`)
+      // The reconnect's own report starts at once: the old socket's sample is not the new socket's.
+      await vi.waitFor(() => expect(releases).toHaveLength(2))
+      // The old sample landing must not clear the flag the new one holds.
+      releases[0]()
+      await new Promise((r) => setTimeout(r, 10))
+      void internals.reportResources()
+      expect(releases).toHaveLength(2)
+      releases[1]()
+      await vi.waitFor(() => expect(reports()).toBe(1))
+      agent.disconnect()
     })
   })
 
@@ -4329,10 +5625,18 @@ describe('IOSAgent', () => {
       leanRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tapflow-lean-agent-'))
       store = new LeanStore(leanRoot)
       order = []
-      const apply = store.apply.bind(store)
+      lastReady = { promise: Promise.resolve({}), resolve: () => {} }
+      // `setTier` reverts before it applies; only the top-level calls are the agent's decisions, so a revert made
+      // inside one is not recorded on its own.
+      let inSetTier = false
+      const setTier = store.setTier.bind(store)
       const revert = store.revert.bind(store)
-      vi.spyOn(store, 'apply').mockImplementation((udid, labels) => { order.push('apply'); apply(udid, labels) })
-      vi.spyOn(store, 'revert').mockImplementation((udid) => { order.push('revert'); return revert(udid) })
+      vi.spyOn(store, 'setTier').mockImplementation((udid, tier, labels) => {
+        order.push(`tier:${tier.name}`)
+        inSetTier = true
+        try { setTier(udid, tier, labels) } finally { inSetTier = false }
+      })
+      vi.spyOn(store, 'revert').mockImplementation((udid) => { if (!inSetTier) order.push('revert'); return revert(udid) })
     })
     afterEach(() => fs.rmSync(leanRoot, { recursive: true, force: true }))
 
@@ -4357,14 +5661,23 @@ describe('IOSAgent', () => {
       browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
       await waitForType(browser, 'session:joined')
       browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-lean', sessionId: agent.sessionId, payload: { deviceId: 'dev-1', ...payload } }))
-      await waitForType(browser, 'device:ready')
+      const ready = await waitForType(browser, 'device:ready')
+      lastReady.resolve(ready['payload'] as Record<string, unknown>)
       return { agent, browser }
+    }
+    /** The payload of the next boot's ready, read by `boot` from the frame it already waits for. */
+    let lastReady: { promise: Promise<Record<string, unknown>>; resolve: (p: Record<string, unknown>) => void }
+    function waitForReadyPayload(): Promise<Record<string, unknown>> {
+      let resolve!: (p: Record<string, unknown>) => void
+      const promise = new Promise<Record<string, unknown>>((r) => { resolve = r })
+      lastReady = { promise, resolve }
+      return promise
     }
 
     it('disables the labels before booting a device that is shut down', async () => {
       const { agent, browser } = await boot(simctlOn('shutdown'), true)
-      expect(order).toEqual(['apply', 'boot'])
-      expect(store.apply).toHaveBeenCalledWith('dev-1', LEAN_LABELS)
+      expect(order).toEqual(['tier:lean', 'boot'])
+      expect(store.setTier).toHaveBeenCalledWith('dev-1', { name: 'lean', keep: [] }, LEAN_LABELS)
       expect(store.isApplied('dev-1')).toBe(true)
       agent.disconnect(); browser.close()
     })
@@ -4377,9 +5690,25 @@ describe('IOSAgent', () => {
       agent.disconnect(); browser.close()
     })
 
-    it('applies after a full erase has shut the device down, before it boots again', async () => {
+    it('sets the tier after a full erase has succeeded, before the device boots again', async () => {
       const { agent, browser } = await boot(simctlOn('booted'), true, { resetMode: 'full-erase' })
-      expect(order).toEqual(['shutdown', 'apply', 'erase', 'boot'])
+      expect(order).toEqual(['shutdown', 'erase', 'tier:lean', 'boot'])
+      agent.disconnect(); browser.close()
+    })
+
+    it('leaves the tier alone when the erase fails, so the device comes back as it was found', async () => {
+      const simctl = simctlOn('booted')
+      ;(simctl.erase as ReturnType<typeof vi.fn>).mockImplementation(async () => { order.push('erase'); throw new Error('disk full') })
+      const agent = new IOSAgent({ intervalMs: 50, lean: true, leanStore: store }, simctl)
+      await agent.connect(`ws://localhost:${port}`)
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      await waitForOpen(browser)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+      await waitForType(browser, 'session:joined')
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-erase', sessionId: agent.sessionId, payload: { deviceId: 'dev-1', resetMode: 'full-erase', serviceTier: { name: 'slim', keep: [] } } }))
+      await waitForType(browser, 'device:boot-error')
+      expect(order).toEqual(['shutdown', 'erase', 'boot'])
+      expect(store.isApplied('dev-1')).toBe(false)
       agent.disconnect(); browser.close()
     })
 
@@ -4399,10 +5728,10 @@ describe('IOSAgent', () => {
     })
 
     it('boots anyway when the store cannot be written', async () => {
-      vi.mocked(store.apply).mockImplementation(() => { order.push('apply'); throw new Error('EACCES') })
+      vi.mocked(store.setTier).mockImplementation(() => { order.push('tier:lean'); throw new Error('EACCES') })
       vi.spyOn(console, 'warn').mockImplementation(() => {})
       const { agent, browser } = await boot(simctlOn('shutdown'), true)
-      expect(order).toEqual(['apply', 'boot'])
+      expect(order).toEqual(['tier:lean', 'boot'])
       agent.disconnect(); browser.close()
     })
 
@@ -4411,7 +5740,7 @@ describe('IOSAgent', () => {
       const { agent, browser } = await boot(simctl, true)
       browser.send(JSON.stringify({ type: 'device:shutdown', requestId: 'rq-off', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
       await waitForType(browser, 'device:shutdown-done')
-      expect(order).toEqual(['apply', 'boot', 'shutdown', 'revert'])
+      expect(order).toEqual(['tier:lean', 'boot', 'shutdown', 'revert'])
       expect(store.isApplied('dev-1')).toBe(false)
       agent.disconnect(); browser.close()
     })
@@ -4423,24 +5752,91 @@ describe('IOSAgent', () => {
       vi.spyOn(console, 'warn').mockImplementation(() => {})
       browser.send(JSON.stringify({ type: 'device:shutdown', requestId: 'rq-off', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
       await waitForType(browser, 'device:shutdown-done')
-      expect(order).toEqual(['apply', 'boot', 'shutdown', 'revert'])
+      expect(order).toEqual(['tier:lean', 'boot', 'shutdown', 'revert'])
       agent.disconnect(); browser.close()
     })
 
     it('with Lean mode off, puts back a device it left lean before booting it', async () => {
       // Marked after connect, so it is the boot path doing this and not the sweep below.
       const { agent, browser } = await boot(simctlOn('shutdown'), false, {}, () => {
-        store.apply('dev-1', LEAN_LABELS)
+        store.setTier('dev-1', { name: 'lean', keep: [] }, LEAN_LABELS)
         order = []
       })
-      expect(order).toEqual(['revert', 'boot'])
+      expect(order).toEqual(['tier:stock', 'boot'])
       expect(store.isApplied('dev-1')).toBe(false)
       agent.disconnect(); browser.close()
     })
 
+    describe('service tiers', () => {
+      const SLIM: ServiceTier = { name: 'slim', keep: ['push'] }
+      const LEAN: ServiceTier = { name: 'lean', keep: [] }
+
+      it('boots a shut-down device onto the tier a run asked for, and says so on ready', async () => {
+        const ready = waitForReadyPayload()
+        const { agent, browser } = await boot(simctlOn('shutdown'), true, { serviceTier: SLIM })
+        expect(order).toEqual(['tier:slim', 'boot'])
+        expect(store.setTier).toHaveBeenCalledWith('dev-1', SLIM, labelsFor(SLIM))
+        expect(labelsFor(SLIM)).not.toContain('com.apple.apsd') // push kept on
+        // Wallet's passd crashes at start-up without financed, so keeping Wallet keeps both.
+        const wallet = labelsFor({ name: 'slim', keep: ['wallet'] })
+        expect(wallet).not.toContain('com.apple.passd')
+        expect(wallet).not.toContain('com.apple.financed')
+        expect(await ready).toMatchObject({ cold: true, serviceTier: SLIM })
+        agent.disconnect(); browser.close()
+      })
+
+      it('restarts a running device that is on another tier', async () => {
+        const ready = waitForReadyPayload()
+        const { agent, browser } = await boot(simctlOn('booted'), true, { serviceTier: SLIM }, () => {
+          store.setTier('dev-1', LEAN, labelsFor(LEAN))
+          order = []
+        })
+        expect(order).toEqual(['shutdown', 'tier:slim', 'boot'])
+        expect(await ready).toMatchObject({ cold: true, serviceTier: SLIM })
+        agent.disconnect(); browser.close()
+      })
+
+      it('leaves a running device that is already on the tier', async () => {
+        const ready = waitForReadyPayload()
+        const { agent, browser } = await boot(simctlOn('booted'), true, { serviceTier: SLIM }, () => {
+          store.setTier('dev-1', SLIM, labelsFor(SLIM))
+          order = []
+        })
+        expect(order).toEqual(['boot'])
+        expect(await ready).toMatchObject({ cold: false, serviceTier: SLIM })
+        agent.disconnect(); browser.close()
+      })
+
+      it('puts a device a run left slim back on exactly the default tier for a boot that asks for none', async () => {
+        // R4-S1: adding Lean mode's labels to slim's would leave slim's on, and hand a person a device without push.
+        const { agent, browser } = await boot(simctlOn('shutdown'), true, {}, () => {
+          store.setTier('dev-1', SLIM, labelsFor(SLIM))
+          order = []
+        })
+        expect(order).toEqual(['tier:lean', 'boot'])
+        expect(store.currentTier('dev-1')).toEqual(LEAN)
+        const disabled = parseDisabledStore(fs.readFileSync(path.join(leanRoot, 'com.apple.CoreSimulator.SimDevice.dev-1', 'disabled.plist'), 'utf8'))
+        expect(Object.keys(disabled).sort()).toEqual([...LEAN_LABELS].sort())
+        agent.disconnect(); browser.close()
+      })
+
+      it('reports each device\'s tier when it registers', async () => {
+        store.setTier('dev-1', SLIM, labelsFor(SLIM))
+        const agent = new IOSAgent({ intervalMs: 50, lean: true, leanStore: store }, simctlOn('booted'))
+        const listed = new WebSocket(`ws://localhost:${port}`)
+        await waitForOpen(listed)
+        await agent.connect(`ws://localhost:${port}`)
+        listed.send(JSON.stringify({ type: 'agents:list' }))
+        const msg = await waitForType(listed, 'agents:listed')
+        const devices = (msg['sessions'] as Array<{ devices: Array<{ serviceTier?: unknown }> }>)[0]!.devices
+        expect(devices[0]!.serviceTier).toEqual(SLIM)
+        agent.disconnect(); listed.close()
+      })
+    })
+
     describe('on connect', () => {
       it('puts back a shut-down device an earlier run left lean', async () => {
-        store.apply('dev-1', LEAN_LABELS)
+        store.setTier('dev-1', { name: 'lean', keep: [] }, LEAN_LABELS)
         const agent = new IOSAgent({ intervalMs: 50, lean: true, leanStore: store }, simctlOn('shutdown'))
         await agent.connect(`ws://localhost:${port}`)
         expect(store.isApplied('dev-1')).toBe(false)
@@ -4449,14 +5845,117 @@ describe('IOSAgent', () => {
 
       it('leaves one that is still running, and one that no longer exists', async () => {
         // The twin of the case above.
-        store.apply('dev-1', LEAN_LABELS)
-        store.apply('gone-1', LEAN_LABELS)
+        store.setTier('dev-1', { name: 'lean', keep: [] }, LEAN_LABELS)
+        store.setTier('gone-1', { name: 'lean', keep: [] }, LEAN_LABELS)
         const agent = new IOSAgent({ intervalMs: 50, lean: true, leanStore: store }, simctlOn('booted'))
         await agent.connect(`ws://localhost:${port}`)
         expect(store.isApplied('dev-1')).toBe(true)
         expect(store.isApplied('gone-1')).toBe(true)
         agent.disconnect()
       })
+    })
+  })
+
+  describe('run reset (flow run)', () => {
+    const RESET = { uninstall: ['com.example.app'], clear: ['com.example.helper'] }
+    let calls: string[]
+
+    function resetSimctl(booted: boolean) {
+      calls = []
+      const simctl = mockSimctl(booted)
+      const record = (name: string) => vi.fn(async (_udid: string, id?: string) => { calls.push(id ? `${name}:${id}` : name) })
+      Object.assign(simctl, {
+        uninstallAppForReset: record('uninstall'),
+        clearAppDataIfInstalled: record('clear'),
+        waitForBootStatus: record('bootstatus'),
+        resetKeychain: record('keychain'),
+        resetPrivacy: record('privacy'),
+        clearLocation: record('location'),
+      })
+      return simctl
+    }
+
+    async function bootWith(simctl: SimctlWrapper, payload: Record<string, unknown>) {
+      const agent = new IOSAgent({ intervalMs: 50 }, simctl)
+      await agent.connect(`ws://localhost:${port}`)
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      await waitForOpen(browser)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+      await waitForType(browser, 'session:joined')
+      browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-reset', sessionId: agent.sessionId, payload: { deviceId: 'dev-1', ...payload } }))
+      return { agent, browser }
+    }
+
+    it('resets the apps and the device before ready, and reports each item', async () => {
+      const simctl = resetSimctl(true)
+      const { agent, browser } = await bootWith(simctl, { runReset: RESET })
+      const ready = await waitForType(browser, 'device:ready')
+      expect(calls).toEqual(['bootstatus', 'uninstall:com.example.app', 'clear:com.example.helper', 'keychain', 'privacy', 'location'])
+      expect(simctl.setPasteboard).toHaveBeenCalledWith('dev-1', '')
+      expect((ready['payload'] as Record<string, unknown>)['runReset']).toEqual({
+        done: ['app-uninstall', 'app-files', 'keychain', 'privacy-services', 'pasteboard', 'location'], failed: [],
+      })
+      agent.disconnect(); browser.close()
+    })
+
+    // Also when the device was already listed `Booted`: it may have been booted moments ago by someone else.
+    it('waits for the system services before resetting a device it just booted', async () => {
+      const simctl = resetSimctl(false)
+      const { agent, browser } = await bootWith(simctl, { runReset: { uninstall: [], clear: [] } })
+      await waitForType(browser, 'device:ready')
+      expect(calls).toEqual(['bootstatus', 'keychain', 'privacy', 'location'])
+      agent.disconnect(); browser.close()
+    })
+
+    it('goes on past an item that fails, and the boot still succeeds', async () => {
+      const simctl = resetSimctl(true)
+      vi.mocked(simctl.resetKeychain).mockRejectedValue(new Error('keychain busy'))
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const { agent, browser } = await bootWith(simctl, { runReset: { uninstall: [], clear: [] } })
+      const ready = await waitForType(browser, 'device:ready')
+      expect((ready['payload'] as Record<string, unknown>)['runReset']).toEqual({
+        done: ['privacy-services', 'pasteboard', 'location'], failed: ['keychain'],
+      })
+      agent.disconnect(); browser.close()
+    })
+
+    // On Android the same id reaches the device's shell, so neither platform passes one that is not an app id.
+    it('fails the app item for an id that is not an app id, and never passes it on', async () => {
+      const simctl = resetSimctl(true)
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const { agent, browser } = await bootWith(simctl, { runReset: { uninstall: [], clear: ['x;reboot', 'com.example.ok'] } })
+      const ready = await waitForType(browser, 'device:ready')
+      expect(calls).toContain('clear:com.example.ok')
+      expect(calls.some((c) => c.includes('reboot'))).toBe(false)
+      expect((ready['payload'] as { runReset: { failed: string[] } }).runReset.failed).toEqual(['app-files'])
+      agent.disconnect(); browser.close()
+    })
+
+    it('resets nothing for a boot that did not ask', async () => {
+      const simctl = resetSimctl(true)
+      const { agent, browser } = await bootWith(simctl, {})
+      const ready = await waitForType(browser, 'device:ready')
+      expect(calls).toEqual([])
+      expect(ready['payload']).not.toHaveProperty('runReset')
+      agent.disconnect(); browser.close()
+    })
+
+    it('answers the boot as abandoned when a shutdown arrives mid-reset', async () => {
+      const simctl = resetSimctl(true)
+      let release!: () => void
+      vi.mocked(simctl.resetKeychain).mockImplementation(() => new Promise<void>((r) => { release = r }))
+      const { agent, browser } = await bootWith(simctl, { runReset: { uninstall: [], clear: [] } })
+      await vi.waitFor(() => expect(simctl.resetKeychain).toHaveBeenCalled(), { timeout: 2000 })
+      const abandoned = waitForType(browser, 'device:boot-error')
+      browser.send(JSON.stringify({ type: 'device:shutdown', requestId: 'rq-off', sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+      await vi.waitFor(() => expect(simctl.shutdown).toHaveBeenCalled(), { timeout: 2000 })
+      release()
+      const e = await abandoned
+      expect(e['requestId']).toBe('rq-reset')
+      // The steps after the shutdown did not run, and nothing past the reset touched the device being shut down.
+      expect(simctl.resetPrivacy).not.toHaveBeenCalled()
+      expect(simctl.rotate).not.toHaveBeenCalled()
+      agent.disconnect(); browser.close()
     })
   })
 })

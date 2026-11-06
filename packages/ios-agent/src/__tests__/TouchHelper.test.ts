@@ -106,6 +106,103 @@ describe('TouchHelper.stop()', () => {
   })
 })
 
+// A client leaving mid-gesture cancels the touch instead of ending it, so the app does not take it for a tap (#1115).
+// The end it sends next must write nothing, and a cancel must never reach a helper with nothing down — one sent that
+// way crashed backboardd in another tool.
+describe('TouchHelper.touchCancel()', () => {
+  const types = (proc: FakeProc) => proc.stdin.write.mock.calls.map((c) => (c[0] as Buffer)[0])
+
+  it('writes a cancel frame for a touch that is down, and the end after it writes nothing', async () => {
+    const { helper, proc } = await setupHelper()
+    helper.touchStart(0.5, 0.5)
+    expect(helper.touchCancel()).toBe(true)
+    expect(helper.touchEnd()).toBe(false)
+    expect(types(proc)).toEqual([1, 13])
+  })
+
+  it('writes nothing when no touch is down: never started, or already ended', async () => {
+    const { helper, proc } = await setupHelper()
+    expect(helper.touchCancel()).toBe(false)
+    helper.touchStart(0.5, 0.5)
+    helper.touchEnd()
+    expect(helper.touchCancel()).toBe(false)
+    expect(types(proc)).toEqual([1, 3])
+  })
+
+  it('drops an up held back for the minimum contact, and cancels instead', async () => {
+    const { helper, proc } = await setupHelper()
+    helper.touchStart(0.5, 0.5)
+    const held = helper.touchEndAfterMinContact()
+    expect(helper.touchCancel()).toBe(true)
+    // Answered at the cancel, not when the minimum contact would have run out.
+    await expect(Promise.race([held, new Promise((r) => setTimeout(() => r('still held'), 0))])).resolves.toBe(false)
+    await new Promise((r) => setTimeout(r, 80))
+    expect(types(proc)).toEqual([1, 13])
+  })
+
+  it('does not reach a helper that replaced the one the touch went down on', async () => {
+    const first = makeFakeProc()
+    const second = makeFakeProc()
+    const { helper } = await startedHelper([first, second])
+    helper.touchStart(0.5, 0.5)
+    die(first)
+    announceReady(second)
+    expect(helper.touchCancel()).toBe(false)
+    expect(types(second)).toEqual([])
+  })
+
+  it('leaves an open pinch alone', async () => {
+    const { helper, proc } = await setupHelper()
+    helper.pinchStart(0.4, 0.5, 0.6, 0.5)
+    expect(helper.touchCancel()).toBe(false)
+    expect(types(proc)).toEqual([6])
+  })
+})
+
+// What a boot waits on before it announces the device (#1114): a client acting on `device:ready` at once was refused
+// its first input while the helper the boot had just started was still coming up.
+describe('TouchHelper.whenReady()', () => {
+  it('resolves once the helper announces itself, and at once when it already has', async () => {
+    const proc = makeFakeProc()
+    const { helper } = await loadHelper([proc])
+    helper.start()
+    let settled: boolean | undefined
+    void helper.whenReady().then((r) => { settled = r })
+    await Promise.resolve()
+    expect(settled).toBeUndefined()
+    announceReady(proc)
+    await Promise.resolve()
+    expect(settled).toBe(true)
+    await expect(helper.whenReady()).resolves.toBe(true)
+  })
+
+  // A helper that dies before it is ready is replaced, so the wait carries on to the replacement.
+  it('keeps waiting across a helper that died before it was ready', async () => {
+    const first = makeFakeProc()
+    const second = makeFakeProc()
+    const { helper } = await loadHelper([first, second])
+    helper.start()
+    const ready = helper.whenReady()
+    die(first)
+    announceReady(second)
+    await expect(ready).resolves.toBe(true)
+  })
+
+  it('answers false when the channel is stopped before it is ready', async () => {
+    vi.useFakeTimers()
+    try {
+      const { helper } = await loadHelper([makeFakeProc()])
+      helper.start()
+      const ready = helper.whenReady()
+      helper.stop()
+      await expect(ready).resolves.toBe(false)
+      await expect(helper.whenReady()).resolves.toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
 // A running helper is not a usable one. Measured: ~200ms between the two, and a frame written in
 // between is silently ineffective — which is #482's failure in a narrower window, so it must not
 // be reported as delivered.
@@ -594,4 +691,79 @@ describe('TouchHelper — which frames may resurrect the helper', () => {
       expect(spawn).toHaveBeenCalledTimes(1)
     })
   }
+})
+
+describe('minimum contact', () => {
+  afterEach(() => { vi.useRealTimers() })
+
+  // The frame types written so far: 1 down, 2 move, 3 up.
+  const types = (proc: FakeProc) => proc.stdin.write.mock.calls.map((c) => (c[0] as Buffer)[0])
+
+  it('holds back the up of a touch shorter than MIN_CONTACT_MS, then writes it', async () => {
+    const { helper, proc } = await setupHelper()
+    const { MIN_CONTACT_MS } = await import('../TouchHelper.js')
+    vi.useFakeTimers()
+    helper.touchStart(0.5, 0.5)
+    const ended = helper.touchEndAfterMinContact()
+    await vi.advanceTimersByTimeAsync(MIN_CONTACT_MS - 1)
+    expect(types(proc)).toEqual([1])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(types(proc)).toEqual([1, 3])
+    await expect(ended).resolves.toBe(true)
+  })
+
+  it('writes the up at once when the touch already lasted long enough', async () => {
+    const { helper, proc } = await setupHelper()
+    const { MIN_CONTACT_MS } = await import('../TouchHelper.js')
+    vi.useFakeTimers()
+    helper.touchStart(0.5, 0.5)
+    await vi.advanceTimersByTimeAsync(MIN_CONTACT_MS)
+    const ended = helper.touchEndAfterMinContact()
+    expect(types(proc)).toEqual([1, 3])
+    await expect(ended).resolves.toBe(true)
+  })
+
+  it('writes a held-back up before the next touch goes down', async () => {
+    const { helper, proc } = await setupHelper()
+    vi.useFakeTimers()
+    helper.touchStart(0.2, 0.2)
+    const first = helper.touchEndAfterMinContact()
+    helper.touchStart(0.8, 0.8)
+    expect(types(proc)).toEqual([1, 3, 1])
+    await expect(first).resolves.toBe(true)
+    // and the timer it was waiting on writes nothing more
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(types(proc)).toEqual([1, 3, 1])
+  })
+
+  it('writes a held-back up with its own touch\'s position, not the next one\'s', async () => {
+    const { helper, proc } = await setupHelper()
+    vi.useFakeTimers()
+    helper.touchStart(0.2, 0.3)
+    void helper.touchEndAfterMinContact()
+    helper.touchStart(0.8, 0.9)
+    const up = proc.stdin.write.mock.calls.map((c) => c[0] as Buffer).find((b) => b[0] === 3)!
+    expect([up.readFloatBE(1), up.readFloatBE(5)].map((v) => Math.round(v * 10) / 10)).toEqual([0.2, 0.3])
+  })
+
+  it('writes a held-back up before a pinch opens', async () => {
+    const { helper, proc } = await setupHelper()
+    vi.useFakeTimers()
+    helper.touchStart(0.2, 0.2)
+    const first = helper.touchEndAfterMinContact()
+    helper.pinchStart(0.4, 0.4, 0.6, 0.6)
+    expect(types(proc)).toEqual([1, 3, 6])
+    await expect(first).resolves.toBe(true)
+  })
+
+  it('answers a held-back up as not sent when the helper stops, and writes nothing', async () => {
+    const { helper, proc } = await setupHelper()
+    vi.useFakeTimers()
+    helper.touchStart(0.5, 0.5)
+    const ended = helper.touchEndAfterMinContact()
+    helper.stop()
+    await expect(ended).resolves.toBe(false)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(types(proc)).toEqual([1])
+  })
 })

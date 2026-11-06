@@ -19,7 +19,8 @@ It also toggles **airplane mode** per device (#607) — the Android half of the 
 ## HOW
 
 - ADB commands are isolated in `AdbWrapper`, swappable with an `AdbRunner` mock in tests.
-- **UI tree** (`queryUITree` / `ui:tree:request`): `AdbWrapper.dumpUiHierarchy` runs `adb exec-out timeout 10 uiautomator dump /dev/tty` — the device-side toybox `timeout` bounds the dump because uiautomator waits for an idle window and can hang on continuous animation; a timed-out dump surfaces as an explicit `PlatformError`, never a silent empty tree. `uiTree.ts` parses the XML into the unified `UIElement[]` schema (agent-core); the screen size comes from the root node bounds, so landscape dumps normalize correctly without a `wm size` round-trip.
+- **UI tree** (`queryUITree` / `ui:tree:request`): `AdbWrapper.dumpUiHierarchy` runs **`bin/tapflow-uidump.jar`** through `app_process` — the device's own `uiautomator.jar` classes (`UiAutomationShellWrapper`, `AccessibilityNodeInfoDumper`, by reflection), so the XML is `uiautomator dump`'s, with the one difference that matters: the idle wait is 300 ms of quiet up to 1 s and **not fatal**. `uiautomator dump` asks for a second of quiet and fails after ten (`could not get idle state`), so on a screen that never settles — a running stopwatch, measured 2/2 — every selector step failed; the jar reads it in 2.0 s (4/4), and a still screen in 1.3 s instead of 2.05 s. 300 ms, not less: the framework spaces content-change events 100 ms apart, so a shorter window reads the gaps inside a transition as quiet (100 ms was 1.1 s on a still screen; 500 ms gave the gain back at ~2 s). The jar is pushed once per device per agent run, named by its content hash, and pushed again after a read that produced neither XML nor the marker (a wiped emulator comes back on the same serial without it); a failure inside the classes (another UiAutomation connected) is `ERROR`, falls back for that read only, and is not taken as unsupported. The jar runs under `timeout 4` so it and the fallback fit the relay's 15 s tree deadline; `exec-out` carries no exit status, so an image lacking those classes is recognised by the `TAPFLOW_UIDUMP_UNSUPPORTED` line and that device goes to `uiautomator dump` (still under the device-side `timeout 10`) from then on. A dump with no XML is an explicit `PlatformError`, never a silent empty tree. `uiTree.ts` parses the XML into the unified `UIElement[]` schema (agent-core); the screen size comes from the root node bounds, so landscape dumps normalize correctly without a `wm size` round-trip.
+  - **The jar is committed prebuilt**, like `scrcpy-server.jar`: source in `uidump/src`, rebuilt with `scripts/build-uidump.sh` (javac + the SDK's `d8`). `bin/tapflow-uidump.source-sha256` records what it was built from, and `uidumpJar.test.ts` fails when the source changed without a rebuild.
 - On emulator boot: `EmulatorLauncher.waitForBoot(serial)` — polls `sys.boot_completed=1`, bounded by
   `EmulatorLauncher.BOOT_READY_TIMEOUT_MS` (120s). Named and exported because a relay client that gives up
   first turns this agent's own answer into a bare timeout (#549); the relationship is held across packages
@@ -47,8 +48,9 @@ It also toggles **airplane mode** per device (#607) — the Android half of the 
   every backend, and `mcp-server` / `flow-runner` never see the backend. Removing it is a separate decision (real-
   device support, and what the fallback becomes), not settled.
 - **gRPC backend (emulator default)**: `EmulatorGrpcClient` connects to the emulator's gRPC endpoint (`-grpc <port>`, default 8554, unsecured localhost) and reads `streamScreenshot` RGBA8888 frames → `EmulatorVideo` pipes them to the `emulator-encoder` Swift helper (Mac VideoToolbox: baseline, B-frames off, BT.709, force-IDR on demand), **bypassing the emulator's slow guest software H.264 encoder**. Mirrors the ios-agent VideoToolbox path so both platforms share one encode pipeline. The screenshot stream is frame-driven (no frames while static), so no static-skip is needed.
-- **scrcpy backend (real devices + fallback)**: `ScrcpySession` → `ScrcpyVideo` pushes the scrcpy server to the device, runs it, and receives an H.264 Annex B stream over TCP. Two connections in order — video socket (1st) + control socket (2nd) — before the server begins streaming. `ScrcpyControl` keeps the control socket open. Pin `OMX.google.h264.encoder` (pure software) on a `google_apis/arm64-v8a` (android-34) image — the verified config; the default `c2.android.avc.encoder` (Codec 2.0) shows silent stalls under GPU load that the pump can't detect, and `google_apis_playstore` is untested (see `contributing/android-video-streaming-diagnosis.md`). This guest-encoder constraint applies to scrcpy only — the gRPC path never touches it.
-- **Touch** (`PointerControl`): a backend-agnostic pointer interface satisfied structurally by both `EmulatorGrpcClient` (gRPC) and `ScrcpyControl` (scrcpy) — identical method shapes (sync for scrcpy, async for gRPC), so input handlers stay backend-agnostic. Falls back to `AndroidTouchHelper` (`adb input tap/swipe`) when neither video backend is active — and for **buttons on every backend**, which makes it the adb path that actually runs in production.
+- **scrcpy backend (real devices + fallback)**: `ScrcpySession` → `ScrcpyVideo` pushes the scrcpy server to the device, runs it, and receives an H.264 Annex B stream over TCP. Two connections in order — video socket (1st) + control socket (2nd) — before the server begins streaming. `ScrcpyControl` keeps the control socket open. Pin `OMX.google.h264.encoder` (pure software) on a `google_apis/arm64-v8a` (android-34) image — the config it was verified on, not re-verified on the android-35 image `tapflow setup android` installs; the default `c2.android.avc.encoder` (Codec 2.0) shows silent stalls under GPU load that the pump can't detect, and `google_apis_playstore` is untested (see `contributing/android-video-streaming-diagnosis.md`). This guest-encoder constraint applies to scrcpy only — the gRPC path never touches it.
+- **Touch** (`PointerControl`): a backend-agnostic pointer interface satisfied structurally by both `EmulatorGrpcClient` (gRPC) and `ScrcpyControl` (scrcpy) — identical method shapes (sync for scrcpy, async for gRPC), so input handlers stay backend-agnostic. Falls back to `AndroidTouchHelper` (`adb input tap/swipe`) when neither video backend is active — and for **buttons on every backend**, which makes it the adb path that actually runs in production. `adb input tap` has no duration, so a touch held past `HELD_TOUCH_MS` without moving is replayed as a same-point `input swipe` lasting as long as it was held — adb's long press. Sending it as a tap answered a flow's `longPressOn` with `delivered` while the app saw a tap. The hold is replayed after the end arrives, so its ack comes that much later; both clients wait the hold on top of their ack window.
+- **Cancel** (`input:touch:cancel`, #1115) goes through `closeGesture` like an end, so the record is gone before anything awaits and the client's end that follows finds nothing. Per backend: **gRPC** has no cancel in its touch API, so `EmulatorGrpcClient.touchCancel` marks the slot a palm with a raw evdev event (`streamInputEvent`, `ABS_MT_TOOL_TYPE=MT_TOOL_PALM`), which Android's input reader turns into `ACTION_CANCEL` (Android 11+), then releases it and puts it back to a finger — one unit on the touch queue, the release sent even when the palm is refused, and a failed put-back redone before the next press (a slot left a palm cancels every later touch while each is acked delivered). Measured on a Pixel 6 (Android 14). **scrcpy** sends `ACTION_CANCEL` then `ACTION_UP` (its server forgets a pointer only on an up; not measured on a device). **adb** drops the accumulated gesture, so nothing is replayed.
 
 ### Input acks answer with a reason, and the three paths fail differently
 
@@ -58,13 +60,23 @@ One interface, three unrelated failure signals — this is the part that is easy
 
 | path | dispatch | how failure shows | client-side cancellation |
 |---|---|---|---|
-| `EmulatorGrpcClient` | promise | rejects; input RPCs carry a deadline | yes, of *our wait* — see the caveat below |
+| `EmulatorGrpcClient` | promise, **one touch call at a time** | rejects; input RPCs carry a deadline | yes, of *our wait* — see the caveat below |
 | `ScrcpyControl` | `socket.write()`, returns `void` | **nothing**. `write()` does not throw for a dead peer, so `isReady()` (`socket.writable`) is the only signal | n/a |
 | `AndroidTouchHelper` | `adb shell input …` | promise rejects | no — the child is not killed |
 
 Measured against a killed emulator: the gRPC RPC rejects in **4ms** with `14 UNAVAILABLE … ECONNREFUSED`, so an unreachable emulator answers on its own and the deadline never comes into it. `isReady()` stays `true` through that, because for this backend it only reports "we closed it"; the rejection carries the rest.
 
 **What the deadline does and does not buy.** It cancels *our* call, not a request the emulator already applied. Since an unreachable emulator rejects immediately, the only case the deadline actually fires in is a client still connected but not responding — and there we cannot know whether the input landed, so a caller that retries on the error can double it. That is the same hazard that argued against bounding the adb path; it is accepted here only because the window is much narrower (1500ms of silence from a connected emulator, versus every stuck `adb` call). If it turns out to matter, the answer is a distinct outcome meaning "unknown, do not retry", not a shorter deadline.
+
+**Touch calls are serialised, so the deadline adds up.** Each touch event is its own unary call, and the emulator does
+not take concurrent calls in the order they were sent — measured: right after an app install a tap's up overtook its
+down, the kernel dropped the up, and the touch stayed pressed. `EmulatorGrpcClient` therefore sends each touch call once
+the one before it has settled. Two consequences. On a connected emulator that does not answer, the worst wait is the
+queue depth × 1500ms, not 1500ms: a tap's ack comes after about 3s, past MCP's 2s window, and a swipe's after its moves
+too, so those callers see an unanswered input rather than `failed`. And "settled" includes a call our deadline gave up
+on, which the emulator may still apply later — the order holds for answered calls, not for abandoned ones. A dashboard
+drag sends a move every 16ms, so an emulator slower than that per call builds a backlog behind the drag; coalescing
+queued moves would bound it, and is unmeasured and undecided.
 
 - **`isReady()` is not a liveness probe.** `socket.writable` is a local-end flag: it goes false after our own destroy, after a FIN (`allowHalfOpen` defaults false, so node ends our writable side), or after an error was already observed. Edge-triggered and one turn late, so the first input after a silent death still reads ready. It cannot see a live socket whose guest stopped consuming. The ack promises delivery, not landing, so that is consistent — do not read more into it.
 - **The adb path is deliberately unbounded.** Racing a timer would not help: the child cannot be killed (`bounded()` records why — killing `input` mid-write can leave the guest worse off), so a timeout would answer failure while the input was still on its way, invite a retry, and land it twice. Unbounded means a wedged guest produces no ack and the caller falls back to its own timeout, which is what happened before this change. One child per input the user actually made is the honest ceiling.
@@ -75,7 +87,46 @@ Measured against a killed emulator: the gRPC RPC rejects in **4ms** with `14 UNA
 - **Metrics**: `TAPFLOW_STREAM_METRICS=1` logs the throughput baseline (`stream metrics … fps/KB·s/drop`, every 5 s); gRPC capture fps is set by `TAPFLOW_ANDROID_FPS` (default 30). Full instrumentation surface and the user-facing tuning knobs are in [`contributing/measurement.md`](../../contributing/measurement.md).
 - AVD name is the stable key for `Device.id` (`"avd:<name>"`). ADB serial is kept only in the internal `serialMap`.
 - SDK binaries resolve through `sdk.ts`: `ADB_PATH` (adb only), then `ANDROID_HOME`, `ANDROID_SDK_ROOT`, the standard macOS/Linux SDK directories, then `PATH` — the SDK candidates `tapflow doctor` uses, so an SDK doctor finds is one the agent finds (#903). Not the same order: doctor's `resolveAdb` tries `PATH` first, so with two adbs installed the two can name different ones. Nothing found → a `ValidationError` naming `ANDROID_HOME`, and `listAvds` says so once instead of reporting an empty list silently.
-- Apple Silicon Mac: `system-images;android-34;google_apis;arm64-v8a` image required.
+- Apple Silicon Mac: `system-images;android-35;google_apis;arm64-v8a` image required — the level `tapflow setup android` installs (`AVD_IMAGE_API` in the CLI's `setup.ts`).
+
+### Rotation turns the emulator's body (gRPC), and a touch names the picture it is in
+
+An emulator streaming over gRPC is drawn **as its body is held**, the iOS model: `AndroidChrome.bodyRotation`
+says how far the body is turned clockwise, and Rotate turns the body. scrcpy (real devices, the fallback) keeps
+the portrait/landscape toggle and never sends `bodyRotation` — its frames are the natural panel.
+
+- **Measured, and what the design rests on** (Pixel_9_API_36, Pixel_9_Pro_Fold_API_36, `-read-only`):
+  `adb emu rotate` turns the body a quarter **clockwise**, relative; the gRPC frame follows within 53 ms, even
+  on a portrait-locked screen; that frame is the device *as held* (body a quarter clockwise: frame (0,0) is the
+  screen's (0,1)); `SkinRotation` `REVERSE_LANDSCAPE` is that quarter, so `bodyRotation = 360 − SKIN_DEGREES`;
+  folding does not move the body; the Fold AVD boots with its body already a quarter round.
+- **Read before every turn, confirm every step** (`turnBodyTo`): the console accelerometer
+  (`readBodyRotation`, no gRPC needed) says where the body is, `emu rotate` runs the needed number of times,
+  and each step is read back. A remembered start is #910's shape; a lost step is put right by the next read.
+  `state.body` is whichever came last of that read and a frame's skin.
+- **Touches stay in the display's space unless they say otherwise.** MCP's `tap` divides by `adb screencap`
+  (the display), flows tap uiautomator bounds (the display), and older dashboards send the display, so a point
+  with no `space` goes through `toDevicePx`'s `toNaturalPoint(rotation)` as before. A first design inverted
+  every point by the skin and would have moved every one of those taps.
+- **The dashboard's body mode sends the frame's own point, marked `space: 'frame'`** (`fromFrame`). The agent
+  turns it by the newest frame's skin (`state.latestFrame`), which follows a turn within a frame, rather than
+  by the chrome's correction, which follows 0.6–3.6 s later. Turned in the dashboard by that correction instead,
+  a touch in that window landed a quarter off, so the dashboard dropped them, and the tester felt input stall
+  after every turn. `fromFrame` turns by `skin − rotation` and `toDevicePx` by `rotation`, so the two compose
+  to the skin and the lag of `rotation` cancels on the channel path too.
+- **No `wm user-rotation lock` on this path** — not on Rotate, not on a foldable's boot, not carried across
+  a fold (`finishPosture`). The lock is what kept apps from following the body. Earlier versions wrote one
+  and a lock tapflow wrote cannot be told from one a person chose, so `prepareBody` frees it **once per AVD**
+  (`RotationLockMemory`, a marker beside the AVD; never the real AVD directories under vitest). The toggle on an
+  emulator streaming without gRPC still writes a lock, so writing one **forgets** the AVD (`lockWritten`) and the
+  next gRPC session frees it again: that lock is tapflow's, not a person's.
+- **A `direction` never takes the toggle.** Only a viewer drawing the body sends one, and it can arrive with no
+  gRPC client — a stream restarting, a step queued behind a turn that outlived its session. The body is turned
+  through the console then (no gRPC needed), and a device with no body ignores it; answering with the toggle
+  wrote `wm user-rotation lock 3`.
+- **Who stands the body up**: a boot that started the emulator (`launched`) and a run (`runReset`), console
+  only and ahead of the backend split, so an emulator that falls back to scrcpy starts upright for its
+  toggle too. Any other session joins the body where it is held. Real devices keep `uprightOnBoot`.
 
 ### An entry point with no session refuses rather than choosing
 
@@ -153,6 +204,17 @@ new gesture. iOS reaches the same reason by a different route (its gesture-owner
 not yet injecting; here a path either has a channel or does not. Written down so the gap is a fact
 about the platform rather than an oversight.
 
+### The device list is re-read every 30 s (#1085)
+
+Same mechanism as iOS (`DeviceListWatcher`, `offerDevices`), with one Android rule: **the re-read uses
+`AdbWrapper.peekDevices`, never `listDevices`.** `listDevices` syncs `serialMap` from `adb devices`, which is how a
+boot learns the serial of the emulator it launched; a re-read every 30 s must not move it under a boot. Every adb call of a
+re-read is bounded (`execBounded`, 10 s), unlike the boot path's: the watcher runs one read at a time, so a call
+stuck on a wedged emulator would otherwise stop every later re-read. Each AVD's
+config is read once per connection (`avdInfo`): its form factor, and its version from the system image
+(`osVersionFromConfig`), so an emulator that is not running is grouped by version too. A running emulator's
+`getprop` answer wins.
+
 ## HOW NOT
 
 - Do not hardcode the ADB or emulator path, or read `ANDROID_HOME` directly — call `getAdbPath()` / `getEmulatorPath()` from `sdk.ts`.
@@ -162,4 +224,5 @@ about the platform rather than an oversight.
 - Do not open only the video socket in `ScrcpySession.start()` and skip the control socket — violates the scrcpy protocol and the server will not start streaming.
 - Do not break the `PointerControl` / `AndroidTouchHelper` interfaces to add low-latency touch — replace only the internal implementation. (Both did gain members for input-ack truthfulness — `isReady()`, and outcomes instead of `void` — which is a different reason and is documented above.)
 - Do not pollute the `agent-core` `DeviceAgent` interface with Android-specific methods.
+- Do not run a child process synchronously on a timer or a poll (`spawnSync`, `execFileSync`); the resource report did, every 5 s. `EmulatorLauncher.probeEmulator` still does while a wipe settles: [agent-event-loop-blocking.md](../../contributing/agent-event-loop-blocking.md).
 - Do not "correct" stream colors toward the Android emulator window (e.g. patching SPS VUI `transfer_characteristics` / colour metadata). Verified 2026-06-02 (scrcpy stream; the gRPC path also encodes BT.709 / limited-range): the stream is correctly signaled and the browser renders it faithfully — tapflow stays **closer to the design source** while the emulator window **over-saturates**. Measured flat `#FF8000`: source G=128 → tapflow G=119 → emulator G=108 (black/white/pure-RGB identical across all three). This fidelity is intended; see `docs/troubleshooting/android-emulator.md` (#colors-look-different-from-the-emulator-less-saturated).

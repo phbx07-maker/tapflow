@@ -19,7 +19,17 @@ export interface AgentResources {
   slotsTotal: number
   /** Date.now() */
   reportedAt: number
+  /** The kernel's own memory pressure on the agent's Mac. Absent where the agent cannot read it (not macOS) and
+   *  from agents that predate it. */
+  memoryPressure?: MemoryPressure
 }
+
+/**
+ * macOS `kern.memorystatus_vm_pressure_level` (1, 2, 4). An 8 GB Mac idles at `warn` with no simulator running,
+ * so only `critical` means anything to admission: the relay refuses automated cold boots on it
+ * (`host-memory-critical`).
+ */
+export type MemoryPressure = 'normal' | 'warn' | 'critical'
 
 /** What kind of device it is, for what the viewer draws around it. A string literal union, not a
  *  runtime list, so it erases under `import type`; the one runtime copy is the register schema in
@@ -38,6 +48,76 @@ export interface DeviceReport {
    *  does not know rather than refusing the register, so a newer agent's new form factor reaches an
    *  older viewer as absent — which every consumer reads as "draw it as a phone". */
   formFactor?: FormFactor
+  /** The service tier the device boots with now — what its agent last wrote for it. `'unsupported'` for a
+   *  device whose runtime cannot take one (iOS before 18.5, every Android device). Absent from an agent that
+   *  predates tiers. See `ServiceTier`. */
+  serviceTier?: ServiceTier | 'unsupported'
+}
+
+/**
+ * How many of a simulator's background services are switched off when it boots (iOS only). A boot's cost to
+ * the other sessions on its Mac falls with the list: measured on 8 GB, the full list cut the boot's CPU
+ * saturation from 20–49 s to 7–14 s, while `lean` was indistinguishable from `stock`
+ * (`contributing/simulator-boot-contention.md`).
+ *
+ * - `stock`: nothing off.
+ * - `lean`: what the agent's Lean mode turns off — services apps rarely need. A person's default when Lean mode is on.
+ * - `slim`: almost everything, including widgets, Spotlight, push, StoreKit, photos and contacts. Only for an
+ *   automated run that asked for it, with `keep` naming what its app needs back.
+ *
+ * Asked for by a run (`device:boot.payload.serviceTier`), never chosen from who is booting, so the same flow
+ * replays on the same services every time. A boot without one gets the agent's own setting.
+ */
+export type ServiceTierName = 'stock' | 'lean' | 'slim'
+
+/** Features a run can keep on under a tier, each backed by the services it needs (simslim's feature map). */
+export type ServiceFeature =
+  | 'push' | 'storekit' | 'app-store' | 'universal-links' | 'spotlight' | 'siri' | 'icloud' | 'keychain-sync'
+  | 'contacts' | 'calendar' | 'reminders' | 'mail' | 'photos' | 'health' | 'homekit' | 'imessage' | 'widgets'
+  | 'wallet' | 'maps' | 'weather' | 'news' | 'game-center' | 'find-my' | 'screen-time'
+
+/** One value, so a relay that does not know the field drops the tier and its exceptions together — never the
+ *  exceptions alone, which would boot slim with services the app needs switched off. */
+export interface ServiceTier {
+  name: ServiceTierName
+  keep: ServiceFeature[]
+}
+
+/**
+ * What `tapflow flow run` asks the agent to reset before a run, so one run does not inherit what the last left on the
+ * device. A device that stays up between runs keeps it, and so does one shut down and booted again: app data, the
+ * keychain and privacy grants live on disk.
+ *
+ * - `uninstall`: apps the run is about to install. Removing them first drops their data container, App Group
+ *   containers, notification settings and privacy grants in one step, which clearing files cannot (cached defaults).
+ * - `clear`: apps the run uses but does not install. Their files are cleared and they keep running as installed.
+ *
+ * Absent from every other boot: a person's session and an AI agent's exploration keep their state.
+ */
+export interface RunResetRequest {
+  uninstall: string[]
+  clear: string[]
+}
+
+/**
+ * One thing an agent reset, named for what it covers rather than what was hoped for.
+ *
+ * - `app-uninstall` / `app-files`: the two `RunResetRequest` lists (iOS). `app-data`: `pm clear` (Android), which
+ *   covers files, permissions and the running process.
+ * - `keychain`: iOS `simctl keychain reset`. Roots added with `add-root-cert` stay trusted.
+ * - `privacy-services`: iOS `simctl privacy reset all` — only the services simctl names; notifications are not one.
+ * - `pasteboard`: set to an empty string, which is not the same as nothing ever copied.
+ * - `location`: iOS simulated location cleared.
+ *
+ * Device-wide except the app items. An item a platform does not do is never reported, so absence means not reset.
+ */
+export type RunResetItem = 'app-uninstall' | 'app-files' | 'app-data' | 'keychain' | 'privacy-services' | 'pasteboard' | 'location'
+
+/** What the agent actually reset. The only evidence a reset happened: a relay or agent that predates it drops the
+ *  request without a word. */
+export interface RunResetReport {
+  done: RunResetItem[]
+  failed: RunResetItem[]
 }
 
 /** A device as the relay lists it, after adding what only the relay knows. Named `DeviceSummary`
@@ -57,6 +137,59 @@ export interface DeviceSummary extends DeviceReport {
    *  **Never the owner key or the client id.** The owner key is `<userId>:<clientId>` and the client half
    *  comes off the handshake query: a local socket that learned it could claim it and drive the device. */
   holder?: SessionHolder
+  /**
+   * The device is waiting for a person whose connection dropped, and will shut down if they do not come back (#1087).
+   * Sent to everyone, so a teammate picking it knows it is someone's before taking it: this is the one place a
+   * person's session is named to others, because what it protects is that person's app state, which taking the
+   * device wipes. A connected person's session still is not named (`holder` above).
+   */
+  waiting?: DeviceWaiting
+  /** Present when the person the device is waiting for is the one asking — from any browser, since it is the
+   *  signed-in user that matches, not the tab. Absent while an AI client is borrowing the device. */
+  resumable?: true
+  /** How long ago the device started waiting, with `resumable`. A tab that finds its own session held by another of
+   *  its user's tabs waits this long before retrying, so the tab that dropped gets back first. */
+  releasedAgoMs?: number
+  /** A person is holding it from another tab of the asker's own account, live. Absent for an AI client of the same
+   *  account: nothing about that holder is going away, so waiting for it would wait forever. */
+  heldBySelf?: true
+  /** Someone else took or shut down the device while it was waiting for the asker. Sent only to that person, on every
+   *  listing until it expires — never cleared by being read, since every open tab polls. */
+  endedBy?: DeviceEndedBy
+  /** The name an Admin gave the device on the relay (#1085). For people only: `name` stays the device's own, which
+   *  is what an MCP client or a flow picks a device by. */
+  displayName?: string
+  /** An Admin hid the device from the dashboard's device list. The device is still listed, and still offered to
+   *  automation: hiding is for people picking a device by eye. */
+  hidden?: true
+  /** The asker starred the device. Per person. */
+  favourite?: true
+}
+
+export interface DeviceWaiting {
+  /** A label for people (an email, or `local`), as `SessionHolder.user`. Shown on hover, under `name`. */
+  user: string
+  /** What to call them: their display name, or the part of the email before `@` (the rule `/auth/me` uses). */
+  name: string
+  /** Until the device shuts down. Absent while an AI client holds it: its countdown is stopped and starts again in
+   *  full when the client leaves. */
+  remainingMs?: number
+  aiHolding?: true
+  /** The asker is the person waited for. Unlike `resumable` it holds while an AI client borrows the device, so a
+   *  viewer can tell its own borrowed session from someone else's. */
+  yours?: true
+  /** The build last installed on the device, with `yours`: what a link back into the session opens. Absent when the
+   *  relay has no record of one. */
+  buildId?: number
+}
+
+export interface DeviceEndedBy {
+  /** The email of whoever took it, or `local`. */
+  by: string
+  /** What to call them, as `DeviceWaiting.name`. */
+  name: string
+  /** The relay's clock. Only for telling one notice from the next; never compared with the viewer's clock. */
+  at: number
 }
 
 /** A holder as the device list shows it. `user` is a label for people, not an identity to act on. */
@@ -119,6 +252,10 @@ export interface UIElement {
   role: UIElementRole
   label: string
   identifier?: string
+  /** A text field's placeholder (iOS `placeholderValue`, Android `hint`), apart from `label` on purpose: a
+   *  placeholder is not a name, and folding it into one hides the app's missing label. Absent when there is
+   *  none — and from an agent that predates the field, which reads the same as none. */
+  placeholder?: string
   frame: UIElementFrame
   enabled: boolean
   rawRole?: string
@@ -127,6 +264,9 @@ export interface UIElement {
 /** `agents:listed` groups devices by agent machine. */
 export interface SessionInfo {
   agentName?: string
+  /** The Mac's key for settings kept on the relay (device prefs, favourites): its machine id, else its name — the
+   *  identity the relay already dedups agents by. Sent back verbatim as `agent` in those requests. */
+  agentKey?: string
   platform?: string
   resources?: AgentResources
   /** What this agent implements, mirroring `AgentRegister.capabilities`.
@@ -142,7 +282,24 @@ export interface SessionInfo {
    *  absent; the door already defaults it that way (`validate/index.ts`). Optional here would
    *  describe a frame nobody sends and hand every consumer a `?.` to carry for good. */
   capabilities: string[]
+  /** What the relay would do with this Mac now, so the picker shows the relay's judgement instead of
+   *  recomputing a threshold of its own. The same value on every agent of one Mac. Required: one
+   *  producer (`SessionManager.list()`), and the dashboard ships inside the relay package. */
+  admission: MacAdmission
   devices: DeviceSummary[]
+}
+
+export interface MacAdmission {
+  /** A cold boot holds this Mac's boot slot (`relay/src/admission/`). Another boot waits or is refused. */
+  booting: boolean
+  /** No person's `session:start` on this Mac would be let in now (`agent-resources-exhausted`): CPU is over the
+   *  line, or memory is and the relay has no device up here to rejoin. */
+  overloaded: boolean
+  /** Devices of this agent a person's join would be refused for memory now: memory is over the line and the
+   *  relay has not brought these up (`readySent`), so joining would start them. Empty when memory is fine. Per
+   *  device rather than a flag, because "running" by the device list's `status` is not the relay's rule — a
+   *  simulator booted before its agent registered reads `booted` and is still refused. */
+  memoryRefuses: string[]
 }
 
 export interface ChromeRect {
@@ -230,11 +387,44 @@ export interface ChromeData {
   screenRect: ChromeRect
   /** screen corner radius in 2× px (0 if the device has no rounded corners) */
   screenCornerRadius: number
+  /**
+   * Each corner's radius in 2× px, in the same space as `screenRect` — present only when the device type
+   * states them per corner and they differ from what one number can carry. The iPhone Duo's cover is
+   * rounded on its outer side and nearly square at the hinge (59 pt against 8, from its `capabilities.plist`).
+   * A viewer that reads only `screenCornerRadius` gets the largest of the four.
+   */
+  screenCornerRadii?: { topLeft: number; topRight: number; bottomRight: number; bottomLeft: number }
   /** screen width in iOS logical pixels (pt) */
   logicalWidth: number
   /** screen height in iOS logical pixels (pt) */
   logicalHeight: number
   buttons: ChromeButton[]
+  /**
+   * Quarter turns **clockwise** to turn the device on screen — frame and video together — which is the
+   * device's **physical** orientation, the way DeviceHub draws it: the glass turns with the body, and
+   * whether the picture on it stands up is the app's business. An app that does not support the
+   * orientation shows sideways, as it would in a hand. Sent for every iOS simulator by an agent that knows
+   * where it is held: `devicectl device orientation get` on an Xcode 27 host, and inside the simulator on an
+   * older one, whose devicectl does not see simulators. Where neither answers, what the agent last set.
+   *
+   * **Not the same meaning as `AndroidChrome.streamRotation`**, which corrects a capture to stand the
+   * picture up. The two share a name and a unit only.
+   *
+   * It includes the lit panel's native orientation: the Duo's unfolded panel is drawn turned (its
+   * `nativeOrientation` is 270), so holding the device upright turns that panel's frame 90.
+   *
+   * **Absent means no information, not 0.** An older agent never sends it, and a device whose orientation
+   * is not known yet has none; a viewer that read absence as upright would stand a landscape device up
+   * every time a chrome was re-sent.
+   */
+  streamRotation?: 0 | 90 | 180 | 270
+  /**
+   * The length, in 2× px, that a viewer sizes this device by in place of `compositeHeight` — the longest
+   * side of the largest panel's expanded composite. Present only for a device with more than one panel (the
+   * iPhone Duo), so that every panel is drawn at one scale: the cover is half the unfolded device in the
+   * hand, as DeviceHub draws it. Sized by its own frame, each panel filled the same height.
+   */
+  scaleBasis?: number
 }
 
 /** Android chrome — no bezel artwork; the emulator frame carries it. */
@@ -249,17 +439,33 @@ export interface AndroidChrome {
    * Quarter turns **clockwise** to apply to the video before it matches `screenWidth/Height`.
    *
    * The capture does not always arrive in the orientation Android is drawing. The emulator's gRPC
-   * backend captures the panel in the device's fixed physical orientation, so folding — which
-   * rotates Android's screen back to 0 while the skin stays put — leaves the frame a quarter turn
-   * from the picture. Measured on a Pixel 9 Pro Fold: unfolded the two agree, folded the frame is
-   * 2424x1080 against a 1080x2424 screen.
+   * backend captures the panel the way the device's body is held, so the correction is the body's turn
+   * less the display's: folding rotates Android's screen back to 0 while the body stays put, and a
+   * portrait-locked app keeps the screen at 0 while the body is turned. Measured on a Pixel 9 Pro Fold:
+   * unfolded the two agree, folded the frame is 2424x1080 against a 1080x2424 screen.
    *
    * **The agent computes it** rather than the viewer deriving it from the two sizes. Only the agent
    * sees the display's rotation, and a viewer comparing aspect ratios would have to wait for the
    * decoder and this message to agree — which they do not during a fold, so the picture flipped
    * while they disagreed. Absent or 0 means the frame is already upright.
+   *
+   * Still the map from the frame to the screen Android draws when the viewer draws the body (`bodyRotation`) —
+   * the space MCP's screenshot, the UI tree and every touch without a `space` are in. A viewer drawing the body
+   * sends its own touches in the frame's space instead (`PointSpace`), turned by the agent.
    */
   streamRotation?: 0 | 90 | 180 | 270
+  /**
+   * Quarter turns **clockwise** the device's body is turned — the same meaning as `ChromeData.streamRotation`
+   * on iOS, and **not** this type's `streamRotation` (a capture correction), the display's rotation, or a
+   * rotation lock. Derived from the emulator's skin orientation, inverted: `REVERSE_LANDSCAPE` is the body a
+   * quarter clockwise (measured — the frame then arrives as the device is held).
+   *
+   * **Present means the viewer draws the body**: the frame unturned, a portrait-locked app on its side as in
+   * a hand, and `input:rotate { direction }` to turn it. Sent by an emulator streaming over gRPC, from its
+   * first chrome. **Absent means this agent or backend does not report it** — an older agent, or scrcpy (a
+   * real device, or the fallback) — and the viewer toggles portrait/landscape as before. Never "not known yet".
+   */
+  bodyRotation?: 0 | 90 | 180 | 270
 }
 
 /** The `session:chrome` payload. The relay never reads it — it stores and forwards — but the
@@ -272,6 +478,25 @@ export type ChromePayload = ChromeData | AndroidChrome
 export interface AgentRegistered {
   type: 'agent:registered'
   registeredSessions: Array<{ deviceId: string; sessionId: string }>
+  /** What this relay accepts from an agent beyond the messages every relay does. Optional: an older relay omits
+   *  it, and an agent reads the absence as "send only what every relay understands". The relay → agent half of
+   *  the skew markers (protocol AGENTS.md, #662); `capabilities` is agent → relay, `AgentsListed.features` is
+   *  relay → browser. */
+  features?: RelayAgentFeature[]
+}
+
+/** Values of `AgentRegistered.features`. An agent meeting one it does not know ignores it.
+ *  `'device-updates'`: the relay takes `agent:devices` and answers `agent:devices-applied`. */
+export type RelayAgentFeature = 'device-updates'
+
+/** The relay's answer to `agent:devices`: the sessions it made for devices that appeared, and the ones it removed
+ *  for devices that left. Not correlated: the agent sends at most one list at a time per socket, and a list lost
+ *  with its socket is replaced by the next `agent:register`. A device still in use when it left is kept until its
+ *  session ends, so it is in neither array. */
+export interface AgentDevicesApplied {
+  type: 'agent:devices-applied'
+  added: Array<{ deviceId: string; sessionId: string }>
+  removed: Array<{ deviceId: string; sessionId: string }>
 }
 
 export interface StreamRequestIdr {
@@ -362,7 +587,34 @@ export interface AppLaunchToAgent {
   type: 'app:launch'
   sessionId: string
   requestId: string
-  payload: { bundleId: string }
+  payload: { bundleId: string } & LaunchOptions & {
+    /** Everything in the options came from the relay's per-app defaults, none from the caller. An agent that cannot
+     *  deliver them all may launch without them and report an empty `applied`, where it would refuse a caller's: a
+     *  default written for automation must not break the plain Launch button on an app it does not fit. */
+    defaultsOnly?: boolean
+  }
+}
+
+/**
+ * One launch argument's value. A map of these is passed to the app on both platforms: on iOS as `-key value` pairs
+ * after the bundle id (read through `UserDefaults` and `ProcessInfo.arguments`), on Android as intent extras typed by
+ * the value (read through `getIntent().getExtras()`). No fractional numbers: Android's double extra (`--ed`) is
+ * missing on older images and its float one loses precision, so a decimal travels as a string. The limits and the
+ * rules every producer applies are in `@tapflowio/protocol/launch`.
+ */
+export type LaunchArgumentValue = string | number | boolean | string[]
+
+/** What a launch can carry besides the bundle id (#1047). `env` reaches the app's process environment on iOS only;
+ *  Android has no such channel, and an agent there refuses it rather than launching without it. */
+export interface LaunchOptions {
+  arguments?: Record<string, LaunchArgumentValue>
+  env?: Record<string, string>
+}
+
+/** The names of the launch options an agent applied: never the values. */
+export interface LaunchApplied {
+  arguments: string[]
+  env: string[]
 }
 
 export interface ScreenshotRequest {
@@ -394,6 +646,7 @@ export interface UiTreeRequest {
 
 export type RelayToAgent =
   | AgentRegistered
+  | AgentDevicesApplied
   | StreamRequestIdr
   | NetworkRequestState
   | DeviceShutdown
@@ -534,7 +787,30 @@ export interface DeviceReady {
   sessionId?: string
   /** Absent = this is not the answer to a `device:boot`. See 「Lifecycle correlation」 in AGENTS.md. */
   requestId?: string
-  payload: { deviceId: string }
+  payload: {
+    deviceId: string
+    /**
+     * Whether this boot brought the device up, as opposed to finding it already running. Only the agent
+     * can say: it reads the device list after `device:booting` has gone out, and the relay's own
+     * `deviceStatus` is a snapshot from registration. A boot that brings a device up is what costs the
+     * host 30–90 s of memory pressure (`contributing/simulator-boot-contention.md`), so this is the fact
+     * a per-host boot gate needs.
+     *
+     * Judged from the agent's device-list read at the start of this boot, so a device stopped after
+     * that read and booted again reports `false` — an undercharge the gate accepts. A device found
+     * mid-transition counts as cold where the agent can see that state (iOS `unknown`); Android's adb
+     * cannot, and reports `false` for an emulator it can already see.
+     *
+     * Absent = unknown: an agent that predates the field, or the relay's own replay of a ready it
+     * already forwarded. A reader must not treat absent as `false`.
+     */
+    cold?: boolean
+    /** The tier this boot came up with. The relay records it as the device's current tier, since the device
+     *  list it registered with is a snapshot. Absent from an agent that predates tiers. */
+    serviceTier?: ServiceTier | 'unsupported'
+    /** Present only when the boot carried `runReset` and the agent knows it. */
+    runReset?: RunResetReport
+  }
 }
 
 /**
@@ -579,6 +855,9 @@ export interface AppLaunchError extends SessionScoped {
   type: 'app:launch-error'
   message: string
   requestId: string
+  /** Set when the launch was refused because the device's agent predates launch options. A version mismatch, not
+   *  the app failing, so a flow runner counts it as an environment failure. Absent on every other refusal. */
+  reason?: 'agent-outdated'
 }
 
 // The only error on this surface whose correlator is optional, and it is not for compatibility.
@@ -590,7 +869,34 @@ export interface DeviceBootError extends SessionScoped {
   type: 'device:boot-error'
   message: string
   requestId?: string
+  /**
+   * Set only when the relay's per-host boot gate refused the boot, so a client can tell "wait and try
+   * again" from a boot that failed. An agent's own boot failures carry no reason. See `BootRefusalReason`.
+   */
+  reason?: BootRefusalReason
 }
+
+/**
+ * Why the relay refused a boot before it reached an agent. Only automated clients are refused; a person's
+ * boot is held instead (`packages/relay/src/admission/`).
+ *
+ * - `host-booting`: another boot on the same Mac has not settled yet. One boot at a time is the rule,
+ *   because a boot is what slows the other sessions on that Mac (`contributing/simulator-boot-contention.md`).
+ * - `host-memory-critical`: the Mac's kernel reports critical memory pressure (`AgentResources.memoryPressure`).
+ *   Another device started now would push the running ones into swap, so automated boots wait it out.
+ * - `host-at-capacity`: the Mac already runs as many automation-started devices as it is allowed, and every one
+ *   of them is in use. The relay shuts an idle one down to make room when it can, so this means none was idle.
+ */
+export type BootRefusalReason = 'host-booting' | 'host-memory-critical' | 'host-at-capacity'
+
+/**
+ * Every refusal a client may meet on its way to a booted device that means "the Mac is busy, not broken" —
+ * all of them worth waiting out. A join refused for resources and a boot refused by the gate call for the same
+ * response, so they are one type even though they arrive on different messages (`error.reason`,
+ * `device:boot-error.reason`). Types only, like the rest of this entry; a client that needs the members at
+ * runtime mirrors them in a `Record<AdmissionRefusal, true>`, as `SESSION_START_FAILURES` does.
+ */
+export type AdmissionRefusal = BootRefusalReason | Extract<SessionStartFailure, 'agent-resources-exhausted'>
 
 export interface OpenUrlError extends SessionScoped {
   type: 'open-url:error'
@@ -924,11 +1230,27 @@ export type RelayOrAgentToBrowser =
   | NetworkError
   | ClipboardError
   | DeviceShutdownError
+  // Moved out of `AgentToBrowser` for the same reason as `input:type-error`: the relay answers an install with
+  // `keepIfInstalled` itself when the build is already on the device, and it answers in the shape the install's
+  // waiter reads.
+  | AppInstallDone
 
 export interface AgentsListed {
   type: 'agents:listed'
   sessions: SessionInfo[]
+  /**
+   * What this relay understands beyond the messages every relay does: `'device-lease'` (`device:lease`). A client
+   * reads it before sending one, because an older relay drops an unknown message without a word and the client
+   * would otherwise learn that only from its own deadline. Optional, unlike the rest of the listing: the
+   * dashboard cannot skew from the relay it ships in, but a flow runner can, and an older relay omits the key.
+   */
+  features?: RelayFeature[]
 }
+
+/** Values of `AgentsListed.features`. A client meeting one it does not know ignores it.
+ *  `'launch-options'`: `app:launch` carries `arguments` and `env` through. An older relay's validator strips both and
+ *  still answers `app:launch-done`, so a client checks this before sending either. */
+export type RelayFeature = 'device-lease' | 'launch-options'
 
 export interface SessionJoined {
   type: 'session:joined'
@@ -1103,10 +1425,94 @@ export interface WatchEnded {
   reason: WatchEndReason
 }
 
+/**
+ * What the holder of a watched session just did, for its watchers only (A2). Built by the relay from the input and
+ * app commands it passed on to the agent — "passed on", not "applied" — and from the holder's own `session:activity`
+ * labels. Never the text typed (`type` carries a count) nor a URL opened. Nothing is stored: a watcher sees what
+ * happens after it joins.
+ */
+export type WatchActionKind =
+  | { kind: 'tap'; x: number; y: number }
+  | { kind: 'swipe'; from: [number, number]; to: [number, number] }
+  | { kind: 'key'; key: string }
+  | { kind: 'button'; button: string }
+  | { kind: 'type'; chars: number }
+  | { kind: 'pinch' }
+  | { kind: 'launch' }
+  | { kind: 'install' }
+  | { kind: 'clear-state' }
+  | { kind: 'open-url' }
+  | { kind: 'label'; label: string }
+
+export interface WatchAction {
+  type: 'watch:action'
+  sessionId: string
+  /** The relay's clock, ms since the epoch. */
+  at: number
+  action: WatchActionKind
+}
+
 /** Messages the relay originates and no agent sends. */
+/**
+ * A person's boot the relay is holding until another boot on the same Mac has settled, or until the Mac's critical
+ * memory pressure has passed. Sent when the boot is held, and again with the same `until` when what it waits for
+ * changes; it then goes ahead by itself and `device:booting` follows. Answers the held boot,
+ * so it carries its correlator. An automated boot is refused instead (`BootRefusalReason`) and never
+ * receives this.
+ */
+export interface DeviceBootWaiting {
+  type: 'device:boot-waiting'
+  sessionId: string
+  requestId: string
+  /** Epoch ms after which the boot goes ahead even if the other has not settled. */
+  until: number
+  /** What it waits for. Read absence as `host-booting`, the only wait there was before the field. */
+  reason?: BootRefusalReason
+}
+
+/**
+ * The relay chose a device for a `device:lease`, made this client its holder and sent its boot. The boot's own
+ * `device:ready` or `device:boot-error` follows with the lease's `requestId`, as it would for a `device:boot`, after
+ * the `session:joined` a join sends. Sent before both, so the client knows which session they are about.
+ */
+export interface DeviceLeased {
+  type: 'device:leased'
+  requestId: string
+  sessionId: string
+  deviceId: string
+  deviceName: string
+  platform: 'ios' | 'android'
+  /** `pool`: already up from an earlier automated boot, so the boot is warm. `boot`: started for this lease. */
+  source: 'pool' | 'boot'
+}
+
+/**
+ * No device could be leased now. Nothing was joined or booted. `retryable` says whether asking again can help:
+ * every `AdmissionRefusal` and `all-held` can, the others will answer the same until something is changed.
+ */
+export interface DeviceLeaseRefused {
+  type: 'device:lease-refused'
+  requestId: string
+  reason: LeaseRefusalReason
+  message: string
+  retryable: boolean
+}
+
+/**
+ * - an `AdmissionRefusal`: every Mac with a fitting device refused it — the boot gate, the automation cap, or the
+ *   CPU and memory a join is held to; the reason given is the one most worth waiting out.
+ * - `all-held`: every fitting device is held by someone, or is a person's.
+ * - `no-device`: no agent offers a device of this platform, or every one was excluded.
+ * - `bad-request`: no platform could be read: none given, or the build named is not one this relay has.
+ */
+export type LeaseRefusalReason = AdmissionRefusal | 'all-held' | 'no-device' | 'bad-request'
+
 export type RelayToBrowser =
   | RelayOrAgentToBrowser
   | AgentsListed
+  | DeviceBootWaiting
+  | DeviceLeased
+  | DeviceLeaseRefused
   | SessionJoined
   | SessionTerminated
   | SessionAgentAway
@@ -1116,6 +1522,7 @@ export type RelayToBrowser =
   | WatchRefused
   | WatchHolderLeft
   | WatchEnded
+  | WatchAction
 
 export interface DeviceBooting {
   type: 'device:booting'
@@ -1136,10 +1543,16 @@ export interface AppInstallDone {
   requestId: string
 }
 
+/** The app was launched. Not that its screen is up: on iOS this follows the process start, on Android the first frame
+ *  (`am start -W`, bounded at 10 s) — which can still be a splash. What a client may infer, and how flow-runner's `launchApp` waits, is in agent-core's
+ *  `DeviceAgent.launchApp`. */
 export interface AppLaunchDone {
   type: 'app:launch-done'
   sessionId: string
   requestId: string
+  /** The keys the agent applied, present when the launch carried any. Names only: an env value can be a secret, and
+   *  this reaches run records. A launch that sent keys and got no `applied` back lost them somewhere on the way. */
+  applied?: LaunchApplied
 }
 
 export interface AppClearStateDone {
@@ -1215,11 +1628,12 @@ export interface ClipboardWriteDone {
  *  than re-creating them, so it never constructs one — which is exactly why they were missing from
  *  this file until L3: nothing on the relay's own send path referenced them.
  *
- *  The twelve declared below carry `sessionId` as required, on two independent grounds: both agents
+ *  The ones declared below carry `sessionId` as required, on two independent grounds: both agents
  *  include it in every send literal, and the relay's forward gate resolves `sessions.get(msg.sessionId)`
  *  before forwarding, so a message with no sessionId never reaches a browser by this path.
  *
- *  Nine of the ten inherited from `RelayOrAgentToBrowser` now carry it too. Three of them
+ *  Every member inherited from `RelayOrAgentToBrowser` carries it too except `device:ready` — deliberately no
+ *  count, because members move into that union whenever the relay starts producing one. Three of them
  *  (`session:chrome`, `session:deviceInfo`, `device:ready`) were `sessionId?` for as long as the relay's
  *  replay omitted what both agents stamped. Two ways to tighten the *declaration* were weighed and
  *  rejected — declaring the three twice (drift, which is the finding this surface exists to remove), and
@@ -1238,7 +1652,6 @@ export type AgentToBrowser =
   | RelayOrAgentToBrowser
   | DeviceBooting
   | DeviceShutdownDone
-  | AppInstallDone
   | AppLaunchDone
   | AppClearStateDone
   | OpenUrlDone
@@ -1288,6 +1701,14 @@ export interface AgentRegister {
    *  `undefined` off darwin**, and the relay falls back to `agentName` for dedup. */
   agentId?: string
   agentName: string
+  devices: DeviceReport[]
+}
+
+/** The agent's whole device list, sent when it changed after registration (#1085). Full rather than a delta: the
+ *  relay diffs it against its own sessions, so a lost reply cannot leave the two out of step. Sent only to a relay
+ *  that announced `'device-updates'`. */
+export interface AgentDevices {
+  type: 'agent:devices'
   devices: DeviceReport[]
 }
 
@@ -1341,6 +1762,19 @@ export interface UiTreeResponse {
   sessionId: string
   requestId: string
   elements: UIElement[]
+  /**
+   * How many quarter turns **clockwise** the portrait framebuffer takes to stand the app's interface up — the
+   * convention `ChromeData.streamRotation` uses, and the same value when the app turns with the device. The
+   * elements' frames are in that upright interface; a touch is in the framebuffer, so a client placing a touch
+   * from a frame turns the point by this first (`@tapflowio/protocol/screen` `toFramePoint`).
+   *
+   * **The app's, not the device's.** A portrait-locked app on a device held sideways stays 0, and an app on a device
+   * held upside down usually stays in the landscape it was in. Sent by the iOS agent, read from the app itself.
+   * **Absent means no information**: Android (whose tree and touches share the display's space), an older agent,
+   * a multi-panel device (#1116) or a reading that failed. A client then turns nothing, which is what every
+   * client did before this field.
+   */
+  interfaceTurn?: 0 | 90 | 180 | 270
 }
 
 /** Request-scoped, for the same reasons as `ScreenshotError`. */
@@ -1353,6 +1787,7 @@ export interface UiTreeError {
 
 export type AgentToRelay =
   | AgentRegister
+  | AgentDevices
   | AgentResourceReport
   | ScreenshotDone
   | ScreenshotError
@@ -1532,6 +1967,10 @@ export interface SessionStart {
    *  a session nobody may watch — no inference from the credential, which a new auth method would break.
    *  See `ClientKind`. */
   clientKind?: ClientKind
+  /** `false` from a client that never reads the stream (the MCP server; the flow runner when it is not recording
+   *  video): the relay sends this holder no stream frames, video or audio. Watchers are unaffected. Absent or `true`
+   *  is as before. An older relay drops the key and keeps sending. */
+  stream?: boolean
 }
 
 /**
@@ -1546,6 +1985,17 @@ export interface SessionStart {
 export interface WatchStart {
   type: 'watch:start'
   sessionId: string
+}
+
+/**
+ * A human-readable name for what the holder is about to do — a flow step — shown to the session's watchers (A2).
+ * Unanswered and optional: an older relay drops the unknown type without a reply, so a client sends it and moves on.
+ * At most 200 characters, and never something typed or a URL: watchers are the whole team.
+ */
+export interface SessionActivity {
+  type: 'session:activity'
+  sessionId: string
+  label: string
 }
 
 /** Stop watching. Unanswered: there is no waiter, and closing the socket does the same. */
@@ -1567,7 +2017,8 @@ export interface SessionLeave {
   sessionId: string
 }
 
-// `external` is added by the relay on the way through — the browser never sets it.
+// `external` and `automation` are added by the relay on the way through — the browser never sets them.
+// Undeclared on purpose: the parser strips both from what a browser sends, and the relay sets them after it.
 export interface DeviceBoot {
   type: 'device:boot'
   sessionId: string
@@ -1580,7 +2031,36 @@ export interface DeviceBoot {
    * `device:shutdown` below stays optional for the opposite reason — the relay sends that one itself.
    */
   requestId: string
-  payload: { deviceId: string; resetMode?: 'app-only' | 'full-erase'; acceptH264?: boolean; secureContext?: boolean }
+  payload: { deviceId: string; resetMode?: 'app-only' | 'full-erase'; acceptH264?: boolean; secureContext?: boolean; serviceTier?: ServiceTier; runReset?: RunResetRequest }
+}
+
+/**
+ * Ask the relay for a device instead of naming one: it picks a free device of the platform — one automation left
+ * up first, then one it boots on the Mac with the most room — makes this client its holder and boots it, all in one
+ * step, so two clients asking at once never get the same device and every boot still passes the Mac's boot gate.
+ * Answered by `device:leased` then the boot's reply, or by `device:lease-refused`. Send only to a relay listing
+ * `'device-lease'` in `AgentsListed.features`.
+ *
+ * No `sessionId`: choosing the session is what this asks for. So a malformed payload has no address to be refused
+ * at, and every payload field reads an unusable value as absent instead; the relay then refuses what it cannot
+ * serve with `bad-request`.
+ */
+export interface DeviceLease {
+  type: 'device:lease'
+  requestId: string
+  payload: {
+    /** Required unless `buildId` is given; with both, the build's platform wins. */
+    platform?: 'ios' | 'android'
+    /** The build the run installs. The relay reads its platform, which a client holding only `view` cannot. */
+    buildId?: number
+    serviceTier?: ServiceTier
+    acceptH264?: boolean
+    runReset?: RunResetRequest
+    /** As on `session:start`. */
+    stream?: boolean
+    /** Sessions not to lease: ones this run already saw fail. */
+    exclude?: string[]
+  }
 }
 
 export interface AppInstallToRelay {
@@ -1588,9 +2068,19 @@ export interface AppInstallToRelay {
   sessionId: string
   requestId: string
   buildId: number
+  /**
+   * Install only if this build is not already on the device. The relay answers `app:install-done` itself when it
+   * last installed this build there, and joins an install of it already in flight. A viewer sends it when coming
+   * back to a device it was using, because every install clears the app's data first (iOS uninstalls, Android
+   * clears) — so reinstalling on a reconnect would cost the tester the state they came back for.
+   *
+   * Absent means install as before. A relay that predates the field strips it and reinstalls, which is the
+   * behaviour from before it existed.
+   */
+  keepIfInstalled?: boolean
 }
 
-export interface AppLaunchToRelay {
+export interface AppLaunchToRelay extends LaunchOptions {
   type: 'app:launch'
   sessionId: string
   requestId: string
@@ -1654,16 +2144,30 @@ export interface OpenUrl {
   payload: { url: string }
 }
 
+/** Which picture a touch's fractions are of. **Absent means the screen the device draws** — the space of MCP's
+ *  screenshot, the UI tree and a flow, and what every sender but one uses. `'frame'` means the video frame as it
+ *  arrives, which on an Android emulator turned in the hand is that screen turned by the capture's correction.
+ *  The dashboard's body mode sends it so the agent turns the point by the frame it holds now: turned by the
+ *  chrome's correction instead, a touch had to wait out the 0.6–3.6 s the chrome lags a turn.
+ *
+ *  An agent that does not know the field reads the point as the screen, a quarter off on a turned body — so a
+ *  sender uses it only toward an agent that reported `AndroidChrome.bodyRotation`, which is the marker. */
+export type PointSpace = 'frame'
+
+export interface TouchPoint extends Point {
+  space?: PointSpace
+}
+
 export interface InputTouchStart {
   type: 'input:touch:start'
   sessionId: string
-  payload: Point
+  payload: TouchPoint
 }
 
 export interface InputTouchMove {
   type: 'input:touch:move'
   sessionId: string
-  payload: Point
+  payload: TouchPoint
 }
 
 // `payload` is accepted but ignored: the agents call `touchEnd()` without reading it. The
@@ -1676,16 +2180,34 @@ export interface InputTouchEnd {
   payload?: Point
 }
 
+/**
+ * Lift the open touch **without completing it**: the app sees its touch cancelled, not a tap (#1115) — nor a long press,
+ * if the cancel arrives before the app recognised one; a long press the app already acted on cannot be undone.
+ * Sent by a client leaving a session mid-gesture, followed by an `input:touch:end` — an agent that knows this message
+ * has nothing left for that end to complete, and one that predates it (or a relay that drops it) completes the gesture
+ * with the end as before, so no pairing is worse than today. No ack and no `requestId`: it is a terminal frame, but the
+ * client sending it is leaving and nothing waits on it. No coordinates: the touch is cancelled where it is.
+ *
+ * There is no pinch counterpart on purpose. A pinch is applied by its moves, so ending one with a cancel changes little
+ * that an end does not, and scrcpy keeps pointers a cancel leaves behind, which would corrupt the next tap.
+ */
+export interface InputTouchCancel {
+  type: 'input:touch:cancel'
+  sessionId: string
+}
+
 export interface InputPinchStart {
   type: 'input:pinch:start'
   sessionId: string
-  payload: { f0: Point; f1: Point }
+  /** `space` as on a touch — see `PointSpace`. */
+  payload: { f0: Point; f1: Point; space?: PointSpace }
 }
 
 export interface InputPinchMove {
   type: 'input:pinch:move'
   sessionId: string
-  payload: { f0: Point; f1: Point }
+  /** `space` as on a touch — see `PointSpace`. */
+  payload: { f0: Point; f1: Point; space?: PointSpace }
 }
 
 export interface InputPinchEnd {
@@ -1716,10 +2238,17 @@ export interface InputRotate {
    * agent's resets on every re-register while the device stays put — after which an undo meant
    * "go portrait" turned it landscape and every later press stayed inverted. A target is safe to repeat.
    *
+   * **Or a quarter turn from where the device is** (`direction`), for an agent that knows the device's
+   * physical orientation — DeviceHub's own rotate button, and the only form whose meaning does not depend
+   * on which landscape or which panel the device is on. The agent turns from the orientation it reads just
+   * before — never from a per-session memory, which is what #910 was about. Sent only to a device whose
+   * chrome reports the body's turn — iOS `ChromeData.streamRotation`, Android `AndroidChrome.bodyRotation`;
+   * an agent that predates the member ignores it and toggles.
+   *
    * Optional for skew: an agent that predates it ignores the field and toggles, as before. Without it,
    * an agent toggles.
    */
-  payload?: { orientation: 'portrait' | 'landscape' }
+  payload?: { orientation: 'portrait' | 'landscape' } | { direction: 'clockwise' | 'counterclockwise' }
 }
 
 /**
@@ -1783,6 +2312,7 @@ export type BrowserToRelay =
   | SessionEnd
   | SessionLeave
   | DeviceBoot
+  | DeviceLease
   | DeviceShutdown
   | AppInstallToRelay
   | AppLaunchToRelay
@@ -1791,6 +2321,7 @@ export type BrowserToRelay =
   | InputTouchStart
   | InputTouchMove
   | InputTouchEnd
+  | InputTouchCancel
   | InputPinchStart
   | InputPinchMove
   | InputPinchEnd
@@ -1804,4 +2335,5 @@ export type BrowserToRelay =
   | NetworkSet
   | WatchStart
   | WatchStop
+  | SessionActivity
 

@@ -252,7 +252,9 @@ Return all apps. Each app includes a summary of its latest build.
       "id": 7,
       "name": "My App",
       "bundle_id_key": "com.example.app",
-      "platform": "ios",
+      "bundle_ids": { "ios": "com.example.app", "android": "com.example.android" },
+      "build_platforms": ["android", "ios"],
+      "platform": "both",
       "created_at": "2025-05-01T00:00:00.000Z",
       "latest_build_id": 42,
       "version_name": "1.2.3",
@@ -264,10 +266,12 @@ Return all apps. Each app includes a summary of its latest build.
 }
 ```
 
+`bundle_ids` is the app's bundle ID per platform, `null` where it has none. `bundle_id_key` stays for older clients; when the two IDs differ, it holds the iOS one. `build_platforms` lists the platforms the app has builds on.
+
 
 ### `POST /api/v1/apps`
 
-Create an app manually. Requires the **Admin, Developer or QA** role. A Viewer gets `403`.
+Create an app manually. Requires the **Admin, Developer or QA** role. A Viewer gets `403`. If an app with the same `bundle_id_key` already exists, on any platform, you get `409`. Create an app that uses the same bundle ID on iOS and Android once, with `both`. If the IDs differ, create it for one platform and upload the other platform's build with `app_id`; that build's bundle ID is added to the app. `__unknown__` is reserved and gets `400`.
 
 ```
 Body (JSON):
@@ -310,6 +314,45 @@ Delete an app and all its builds, with their comments, recordings, run records a
 ```
 
 
+### `POST /api/v1/apps/:id/merge`
+
+Move one platform of another app into this one. That platform's bundle ID and builds move together, and the builds' comments, recordings and run records go with them. If the other app has nothing left, it is deleted. The app keeps this app's name. To undo it, split the platform out again with [`POST /api/v1/apps/:id/split`](#post-api-v1-apps-id-split); the deleted app's name does not come back. Requires the **Admin, Developer or QA** role.
+
+```
+Body (JSON):
+  fromAppId  number        required  the app to move from
+  platform   ios|android   required  the platform to move
+```
+
+**Response `200`**
+
+```json
+{ "ok": true, "appId": 7, "removedAppId": 9 }
+```
+
+`removedAppId` is there only when the other app was deleted. You get `409` if the platform you move has a bundle ID and this app already has one there, or if the other app has builds carrying the bundle ID of its other platform, or uses one ID on both, so one platform cannot be moved on its own. You get `404` if either app is missing. You get `400` for an app merged into itself, a platform the other app has nothing on, or when either app is the one that collects builds whose bundle ID could not be read (`__unknown__`).
+
+### `POST /api/v1/apps/:id/split`
+
+Move one platform of this app into a new app: the other way round from a merge. That platform's bundle ID and builds move together, and the builds' comments, recordings and run records go with them. The new app is listed first. Requires the **Admin, Developer or QA** role.
+
+```
+Body (JSON):
+  platform   ios|android   required  the platform to move
+  name       string        required  the new app's name
+```
+
+**Response `200`**
+
+```json
+{ "ok": true, "appId": 12 }
+```
+
+`appId` is the new app. This app must keep its other platform, so an app with only one gets `400`. You get `409` if this app uses one bundle ID on both platforms, or has builds carrying the bundle ID of its other platform. You get `404` if the app is missing, and `400` for an empty name, a platform this app has nothing on, or the app that collects builds whose bundle ID could not be read (`__unknown__`).
+
+Uploads that name this app's `app_id` and carry the moved bundle ID go to the new app. Builds whose bundle ID could not be read follow `app_id`, so if the platform you moved had no bundle ID, point CI at the new app's `app_id`.
+
+
 ## Builds
 
 ### `POST /api/v1/builds`
@@ -327,13 +370,17 @@ Only `file` is required; every other field is optional.
 |-------|----------|-------------|
 | `file` | Yes | The build artifact. iOS: `.app.zip` or `.tar.gz` / `.tgz` (a simulator build); Android: `.apk`. Max 500 MB by default (`TAPFLOW_MAX_BUILD_BYTES` changes it). `.ipa` and `.aab` are rejected. |
 | `status` | No | Initial review status — one of `Backlog`, `In Progress`, `Done`, `Rejected`. Omit to leave it unset. |
-| `label` | No | Free-text label to identify the build in App Center (e.g. a branch name or `rc-1`). |
-| `platform` | No | `ios` or `android`. Derived from the file type when omitted. |
-| `app_id` | No | Attach to an existing app explicitly. Normally the app is resolved automatically from the bundle ID. |
+| `label` | No | Free-text label to identify the build in App Center (e.g. a branch name or `rc-1`). Returned as `version_label`. Not used as the app's name when the build file has none (the file name is). |
+| `version_name` | No | A version to use instead of the build file's. It is used to show and group the build; the file is not changed. Empty uses the file's value. |
+| `build_number` | No | A build number to use instead of the build file's, as for `version_name`. |
+| `platform` | No | Ignored. The platform comes from the file type. |
+| `app_id` | No | Attach to an existing app. If that app has no bundle ID on the build's platform and no other app holds the build's ID, the ID is added to the app. Otherwise the build goes to the app for its bundle ID. An upload naming an app a merge removed is routed by its bundle ID instead. When omitted, the bundle ID decides the app. |
 
 ::: warning iOS builds
 `.ipa` files are not supported. Upload `.app.zip`, or the `.tar.gz` / `.tgz` a cloud simulator build produces. Build `.app.zip` with `xcodebuild -sdk iphonesimulator` and zip the `.app` folder.
 :::
+
+`label`, `version_name` and `build_number` are trimmed. A `label` longer than 100 characters is cut to 100; a longer `version_name` or `build_number` gets `400`.
 
 **Response `201`**
 
@@ -344,12 +391,16 @@ Only `file` is required; every other field is optional.
   "name": "My App",
   "version_name": "1.2.3",
   "build_number": "89",
+  "binary": { "version_name": "1.2.3", "build_number": "89" },
+  "version_label": "rc-1",
   "bundle_id": "com.example.app",
   "status_label": "In Progress",
   "platform": "ios",
   "uploaded_at": "2025-05-15T12:00:00.000Z"
 }
 ```
+
+`version_name` and `build_number` are the values in use, which are the overrides when there are any. `binary` holds what was read from the build file; where the two differ, the build was overridden. The list and single-build responses are the same.
 
 
 ### `GET /api/v1/builds`
@@ -360,7 +411,7 @@ Return a paginated list of builds.
 Query:
   page      number                                   page number (default: 0)
   limit     number                                   page size (default: 20, max: 100)
-  q         string                                   search by version name
+  q         string                                   search by version name or label (version_label)
   platform  ios|android                              platform filter
   status    Backlog|In Progress|Done|Rejected        status filter
   app_id    number                                   filter by app
@@ -391,6 +442,7 @@ Return a single build.
   "name": "My App",
   "version_name": "1.2.3",
   "build_number": "89",
+  "binary": { "version_name": "1.2.3", "build_number": "89" },
   "version_label": "rc-1",
   "status_label": "In Progress",
   "platform": "ios",
@@ -406,13 +458,17 @@ Return a single build.
 
 ### `PATCH /api/v1/builds/:id`
 
-Update the status or label of a build. A Viewer gets `403`.
+Update the status, label, version or build number of a build. A Viewer gets `403`.
 
 ```
 Body (JSON):
   status_label  Backlog|In Progress|Done|Rejected|null  optional
   version_label string|null                              optional
+  version_name  string|null                              optional  empty or null goes back to the build file's
+  build_number  string|null                              optional  empty or null goes back to the build file's
 ```
+
+Text fields are trimmed and at most 100 characters; a longer one, or one that is not text, gets `400`. An empty `version_label` removes the label. A version or build number equal to the build file's is stored as not overridden.
 
 **Response `200`**
 
@@ -812,6 +868,8 @@ Body (JSON):
   flows    array   required  The flows to run [{ name, file? }], at most 500
   buildId  number  optional  The build under test
   ci       object  optional  { provider?, branch?, commit?, jobUrl? }. jobUrl is kept only for an http(s) address
+  serviceTier  object  optional  { name: "stock" | "lean" | "slim", keep: [feature] } the run asked its device to boot with. Recorded as requested, before any device boots. Not kept when it is not one
+  resetRequested  boolean  optional  Whether the run asked for its device to be reset. Tells a run whose reset was never reported apart from one that asked for none
 ```
 
 **Response `201`**
@@ -820,19 +878,50 @@ Body (JSON):
 { "id": "3f2b0c7e-8a41-4b5e-9d0f-1c2d3e4f5a6b" }
 ```
 
+### `POST /api/v1/runs/:id/device`
+
+Report what booting the device found: whether it was already up, and what was reset. The runner sends it as soon as the boot answers, so a run that then fails to install or is cancelled still has it.
+
+```
+Body (JSON):
+  sessionId   string   optional  The session holding the device. A run on several devices keeps one entry per session
+  deviceId, deviceName  string  optional
+  cold        boolean  optional  false when the device was already up
+  runReset    object   optional  { done: [item], failed: [item] }. Not kept when it is not one
+```
+
+Reporting again with the same session replaces that device's entry only.
+
+**Response `200`** `{ "ok": true }`
+
+### `POST /api/v1/runs/:id/flows/:idx/start`
+
+Say that flow `idx` started on a device. The dashboard shows a flow reported this way as running on that device. A flow whose result is already reported is not changed.
+
+```
+Body (JSON):
+  sessionId   string  required  The session of the device running the flow
+  deviceId, deviceName  string  optional
+```
+
+**Response `200`** `{ "ok": true }`. A body without `sessionId` gets `400`.
+
 ### `POST /api/v1/runs/:id/flows/:idx`
 
 Report the result of flow `idx`. Reporting the same flow again replaces it.
 
 ```
 Body (JSON):
-  status          "passed" | "failed"  required
+  status          "passed" | "failed" | "skipped"  required
+  skipReason      string               required when skipped, otherwise not sent  "app-mismatch" | "tag-filter"
   durationMs      number               required
   steps           array                required  [{ index, name, status: "passed"|"failed"|"skipped", durationMs, message? }], at most 1000
   failureKind     string               optional  "product" | "environment"
-  failureMessage  string               optional
+  failureMessage  string               optional  For a skipped flow, why it was skipped, in words
   deviceId, deviceName, platform  string  optional
 ```
+
+`skipped` is a flow the runner did not run: `app-mismatch` when its `appId` differs from the build's, `tag-filter` when the tag options left it out. A skipped flow takes no screenshot (`409`), and a flow already reported as `passed` or `failed` cannot be reported as skipped (`409`).
 
 **Response `200`** `{ "ok": true }`
 
@@ -887,11 +976,13 @@ A `build`, `before` or `after` that is not a non-negative integer gets `400`. An
       "exitCode": 1,
       "isCi": true,
       "ci": { "provider": "github", "branch": "main", "commit": "abc1234", "jobUrl": "https://github.com/acme/app/actions/runs/1" },
+      "serviceTier": null,
       "build": { "id": 7, "appName": "Coffee", "versionName": "1.2.0", "buildNumber": "42", "platform": "ios" },
       "createdBy": "ci-bot",
       "flowsTotal": 2,
       "flowsPassed": 1,
       "flowsFailed": 1,
+      "flowsSkipped": 0,
       "createdAt": "2026-10-11 01:00:00",
       "finishedAt": "2026-10-11 01:01:05"
     }
@@ -907,8 +998,10 @@ A `build`, `before` or `after` that is not a non-negative integer gets `400`. An
 
 One run with each flow's result. It has the list item's fields plus:
 
-- `flows`: in the planned order. A reported flow carries `status` (`passed` or `failed`), `steps`, `device`, `durationMs` and `hasScreenshot`. A flow with a video carries `video` with `ended`, `endReason`, `evicted`, `notRecorded` and `bytes`, and `null` when it has none; `notRecorded` says why the runner could not keep one (`jpeg`, `no-keyframe`). A flow not reported yet is `running` (in progress now) or `pending` on a run in progress, and `not-run` on a finished one.
+- `deviceReset`: whether the run reset its device; `null` for a run from a runner that predates resets. `requested` says whether it asked, and once the boot is reported `booted`, `cold` and `report` are added. When the runner names its sessions, `devices` holds `sessionId`, `deviceId`, `deviceName`, `cold` and `report` for each device; with several, the fields beside it are the first device's. List items carry this field too.
+- `flows`: in the planned order. A reported flow carries `status` (`passed` or `failed`), `steps`, `device`, `durationMs` and `hasScreenshot`. A skipped flow carries `status: "skipped"`, `skipReason` and a `failureMessage` that says why. A flow with a video carries `video` with `ended`, `endReason`, `evicted`, `notRecorded` and `bytes`, and `null` when it has none; `notRecorded` says why the runner could not keep one (`jpeg`, `no-keyframe`). A flow not reported yet is `running` (in progress now) or `pending` on a run in progress, and `not-run` on a finished one. A `running` flow whose start the runner reported carries `device` (`id`, `name`, `sessionId`). On a run from a runner that does not report starts, the first flow not reported yet is shown as `running`.
 - `watchSessionId`: the session the runner holds now. Set only while the run is in progress; it goes in the [watch page](/automation/mcp-server#watch-the-device) address.
+- `watchSessionIds`: every session the runner holds now, one per device on a run across several, and empty on a finished run.
 
 An unknown run gets `404`.
 
@@ -1008,6 +1101,51 @@ Query:
 Data is sampled once per minute and retained for 30 days.
 
 
+## Device settings {#device-settings}
+
+Settings for the QA session device list. They are stored on the relay; the devices on the Mac don't change. A device is named by `agent` and `deviceId`: `agent` is the `agentKey` from the device list (`agents:listed`), and `deviceId` is the device's `id` (the UDID on iOS, `avd:<AVD name>` on Android). See [Organize the device list](/testing/qa-session#organize-devices).
+
+### `PUT /api/v1/device-prefs`
+
+Hides a device or gives it a name, for every teammate's list. Requires the **Admin** role; other roles get `403`.
+
+```
+Body (JSON):
+  agent        string          required
+  deviceId     string          required
+  hidden       boolean         optional  keeps the current value when left out
+  displayName  string | null   optional  keeps the current value when left out. An empty string or null goes back to the device's own name (at most 100 characters)
+```
+
+**Response `200`**
+
+```json
+{ "ok": true, "hidden": true, "displayName": "Release phone" }
+```
+
+When a device ends up neither hidden nor renamed, its stored settings are deleted. The device list doesn't leave hidden devices out; it marks them `hidden: true`, so MCP clients and automated runs can keep using them.
+
+### `PUT /api/v1/device-favourites`
+
+Adds a device to your favourites. Each person has their own. Call it with a session cookie or a PAT with the `view` scope; any role can. Calling it again for a device that is already a favourite returns `200`.
+
+```
+Body (JSON):
+  agent     string  required
+  deviceId  string  required
+```
+
+**Response `200`**
+
+```json
+{ "ok": true }
+```
+
+### `DELETE /api/v1/device-favourites`
+
+Removes a device from your favourites. The body and the response are the same as for `PUT`.
+
+
 ## Sessions
 
 Find a `sessionId` in the MCP server's `list_devices` result. Both endpoints take the session cookie or a PAT with the `view` scope.
@@ -1042,11 +1180,14 @@ Return the UI elements on the session device's current screen.
       "frame": { "x": 0.1, "y": 0.8, "width": 0.8, "height": 0.06 },
       "enabled": true
     }
-  ]
+  ],
+  "interfaceTurn": 90
 }
 ```
 
-`frame` is a 0–1 fraction of the screen size. The error status codes match the screenshot endpoint, with a 15-second timeout.
+`frame` is a 0–1 fraction of the screen size, measured on the screen as the app draws it. The error status codes match the screenshot endpoint, with a 15-second timeout.
+
+`interfaceTurn` is how many degrees clockwise the device's portrait screen has to turn for the app's interface to stand upright: `0`, `90`, `180` or `270`. It is present only when the agent can read the app's orientation, which today is iOS only. When it is absent, there is no information about the turn.
 
 
 ## Relay
@@ -1059,14 +1200,17 @@ Return the relay address details the dashboard uses to build addresses for teamm
 
 ```json
 {
-  "lanHost": "192.168.0.10",
+  "lanHost": null,
   "port": 4000,
-  "publicBaseUrl": "https://tap.example.com",
-  "agentRelayUrl": "wss://tap.example.com"
+  "publicBaseUrl": null,
+  "agentRelayUrl": null,
+  "publicUrlWarning": "container-without-public-url",
+  "agentUrlWarning": "container-without-relay-url"
 }
 ```
 
 A value that cannot be determined is `null`. `lanHost` is always `null` when the relay runs in a container.
+`publicUrlWarning` is included only when the relay runs in a container without a public URL for teammate links. `agentUrlWarning` is included only when it runs in a container without `TAPFLOW_RELAY_URL` for agents. Each field is omitted when its condition does not apply.
 
 
 ## Logs

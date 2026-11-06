@@ -1,4 +1,4 @@
-import { RelayServer, initDb, config, install, configFound, assertInstallDir, createCertProvider, startTlsBackgroundTasks, buildCorsOrigins, proxyWithoutPublicUrlWarning, resolveRelayDisplayHost, resolveTunnelPort, isInitialized } from '@tapflowio/relay'
+import { RelayServer, initDb, config, loadLaunchDefaults, install, configFound, assertInstallDir, createCertProvider, startTlsBackgroundTasks, buildCorsOrigins, proxyWithoutPublicUrlWarning, resolveRelayDisplayHost, resolveTunnelPort, isInitialized } from '@tapflowio/relay'
 import type { TunnelRuntime } from '@tapflowio/relay'
 import { AgentRegistry } from '@tapflowio/agent-core'
 import path from 'path'
@@ -48,6 +48,8 @@ export async function cmdStart(opts: StartOptions): Promise<void> {
   step(configFound ? `Config  →  ${install.configPath}` : 'Config  →  defaults (run tapflow init to configure)')
   step(`Data  →  ${config.local.dataDir}`)
   initDb(path.join(config.local.dataDir, 'tapflow.db'))
+  // Before the certificate and the tunnel: a bad launch default exits, and nothing started yet is left running.
+  const launchDefaults = loadLaunchDefaults()
 
   // LAN HTTPS for the secure-context (Smooth/WebCodecs) path — same wiring as `tapflow relay start`.
   let tls: { cert: string; key: string } | undefined
@@ -103,7 +105,7 @@ export async function cmdStart(opts: StartOptions): Promise<void> {
   let server: RelayServer
   try {
     // Construction is inside the try too: a TLS key that does not match its cert throws here.
-    server = new RelayServer({ port: RELAY_PORT, uploadsDir: path.join(config.local.dataDir, 'uploads'), wsBackpressureBytes: config.local.wsBackpressureBytes, trustedProxies: config.local.trustedProxies, corsOrigins: buildCorsOrigins(config, RELAY_PORT, tunnelRuntime), tls, tunnel: tunnelRuntime, tunnelPort })
+    server = new RelayServer({ port: RELAY_PORT, uploadsDir: path.join(config.local.dataDir, 'uploads'), wsBackpressureBytes: config.local.wsBackpressureBytes, trustedProxies: config.local.trustedProxies, corsOrigins: buildCorsOrigins(config, RELAY_PORT, tunnelRuntime), tls, tunnel: tunnelRuntime, tunnelPort, launchDefaults })
     await server.start()
   } catch (err) {
     await tunnel?.stop()
@@ -129,10 +131,23 @@ export async function cmdStart(opts: StartOptions): Promise<void> {
       'Press Ctrl+C to stop.',
     ])
     process.on('SIGINT', () => { stopTls?.(); void tunnel?.stop(); process.exit(0) })
+    process.on('SIGTERM', () => { stopTls?.(); void tunnel?.stop(); process.exit(143) })
     return
   }
 
   const agents: Array<{ disconnect(): void }> = []
+
+  // SIGTERM too (`kill`, a process manager): without it node dies without disconnecting, and every device's UI-tree
+  // runner (a detached xcodebuild, about 650 MB each) outlives it. Registered before connecting, and reading `agents`
+  // when the signal arrives, so a platform already up is stopped while a slower one is still connecting.
+  const shutdown = (code: number) => () => {
+    stopTls?.()
+    agents.forEach((a) => a.disconnect())
+    void tunnel?.stop()
+    process.exit(code)
+  }
+  process.on('SIGINT', shutdown(0))
+  process.on('SIGTERM', shutdown(143))
 
   // ── 5. Connect each registered platform ──────────────────────────────────
   for (const platform of platformsToRun) {
@@ -160,11 +175,4 @@ export async function cmdStart(opts: StartOptions): Promise<void> {
     `Open ${publicUrl ?? `${httpScheme}://${displayHost}:${RELAY_PORT}`} in your browser.`,
     'Press Ctrl+C to stop.',
   ])
-
-  process.on('SIGINT', () => {
-    stopTls?.()
-    agents.forEach((a) => a.disconnect())
-    void tunnel?.stop()
-    process.exit(0)
-  })
 }

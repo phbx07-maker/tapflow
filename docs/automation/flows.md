@@ -6,20 +6,20 @@ description: "The YAML flow format that tapflow flow run replays deterministical
 # Flow Reference
 
 ::: warning Experimental
-tapflow's **AI Automation axis** — the MCP server and the flow runner — is experimental. The manual QA dashboard is the mature, production path; this axis is additive and still maturing. Expect rough edges, especially in selector matching and in timing right after an app launches.
+tapflow's **AI agents** (the MCP server) and **Automation** (the flow runner) are experimental. The manual QA dashboard is the most mature part of tapflow; these two are still maturing. Expect rough edges, especially in selector matching and in timing right after an app launches.
 :::
 
 A flow is a UI test scenario written in YAML, replayed deterministically by `tapflow flow run` with no LLM calls. The same flow always runs in the same order from the same input, so it is idempotent — and it costs nothing in API calls in CI.
 
-::: info Two QA axes
-tapflow has two QA axes. The browser dashboard is the **manual QA axis**, where your team tests by hand; the flow runner covered here is the **automated QA axis**, whose main stage is CI/CD.
+::: info Three ways to use tapflow
+There are three ways to use tapflow, all on the same devices and sessions: **Manual QA** in the browser dashboard, where your team tests by hand; **AI agents**, which drive a device through MCP; and **Automation**, the flow runner covered here, whose main stage is CI/CD.
 
 Flows are not a language you hand-write from scratch — they are an artifact a coding agent generates or a recording produces. To author them with an agent, see [MCP in CI/CD](/automation/mcp-ci).
 :::
 
 ## Flow file structure
 
-A flow has three top-level keys.
+A flow is made of these top-level keys.
 
 ```yaml
 name: login-smoke
@@ -38,19 +38,20 @@ steps:
 | Key | Required | Description |
 |-----|----------|-------------|
 | `name` | No | Name shown in reports. Defaults to the file name. |
-| `appId` | Conditional | Bundle id of the app under test. Required when `clearState` is used without an argument. |
+| `appId` | Conditional | Bundle id of the app under test. Required when `clearState` is used without an argument. With `--build`, it is compared with that build's bundle id ([Choosing flows](#choosing-flows)). |
+| `tags` | No | A list of tags. Use them to pick flows with `--include-tags` and `--exclude-tags`. A tag cannot contain a comma. |
 | `steps` | Yes | The list of steps, run top to bottom. |
 
-Coordinates are normalized 0–1 everywhere. Selectors point at screen elements directly, so you will rarely write pixel coordinates into a flow.
+Coordinates are normalized 0–1 everywhere. Selectors point at screen elements directly, so you will rarely write pixel coordinates into a flow. Coordinates are measured on the screen as the app draws it. When the app is drawn in landscape, `[0.5, 0.1]` is the top center of the landscape screen.
 
 ## Steps
 
-The vocabulary is deliberately small. These ten cover most scenarios.
+The vocabulary is deliberately small. These fifteen cover most scenarios.
 
 | Step | Form | Behavior |
 |------|------|----------|
 | `clearState` | keyword or `clearState: <bundleId>` | Resets the app data. The keyword form uses the top-level `appId`. |
-| `launchApp` | keyword | Launches the build under test. |
+| `launchApp` | keyword or `launchApp: { arguments, env }` | Launches the build under test and waits for its screen to settle: the role, label and id of every UI tree element unchanged for a second, so a splash screen is not taken for the first screen. A screen with no UI tree elements, such as a game, moves on after that second too. A screen whose labels keep changing moves on 3 seconds after it was first read, and one that cannot be read at all after the default per-selector wait. The wait never fails the step. A splash that stays unchanged for longer than a second can still be taken for the first screen. To pass launch arguments, see [Launch arguments](#launch-arguments). |
 | `tapOn` | selector | Taps the center of the matched element. |
 | `inputText` | string | Types text into the focused input field. |
 | `pressKey` | key name | Presses a keyboard key (`Enter`, `Backspace`, `Escape`, …). |
@@ -59,12 +60,17 @@ The vocabulary is deliberately small. These ten cover most scenarios.
 | `openUrl` | URL string | Opens a deep link or URL. |
 | `assertVisible` | selector | Waits until the element appears; fails if it does not. |
 | `assertNotVisible` | selector | Waits until the element disappears; fails if it does not. |
+| `pressButton` | button name | Presses a hardware button. See [Hardware buttons](#hardware-buttons). |
+| `longPressOn` | selector or `{ on, durationMs? }` | Presses the center of the matched element and holds it, 1000 ms by default, at most 60000. To change the time, put the selector under `on`. |
+| `pinch` | `{ on, scale, durationMs? }` | Two fingers about the center of an element or a point. See [Pinch](#pinch). |
+| `setOrientation` | `portrait` or `landscape` | Turns the device upright or sideways. See [Orientation and posture](#orientation-and-posture). |
+| `setPosture` | `folded` or `unfolded` | Folds or unfolds a foldable device. See [Orientation and posture](#orientation-and-posture). |
 
 There is no fixed `sleep` step. Waiting is always condition-based. To wait for a transition, give `assertVisible` a `timeout`.
 
 ### Selectors
 
-`tapOn`, `assertVisible`, and `assertNotVisible` target an element with a selector, which takes three forms.
+`tapOn`, `assertVisible`, `assertNotVisible`, `longPressOn` and the `on` of `pinch` target an element with a selector, which takes three forms.
 
 ```yaml
 # a single string — resolved in the order below
@@ -83,9 +89,13 @@ There is no fixed `sleep` step. Waiting is always condition-based. To wait for a
 - tapOn: { role: cell, index: 2 }
 ```
 
-A bare-string selector resolves in the order **exact identifier → exact label → partial label**. Once a stage matches, later stages are not tried.
+A bare-string selector resolves in the order **exact identifier → exact label → partial label → exact placeholder**. Once a stage matches, later stages are not tried.
+
+A placeholder is the hint text an empty input field shows. An input field with neither a label nor an identifier can be found by its placeholder. Because the placeholder is the last stage, an element whose label is the same text matches first. A placeholder never matches in part. On iOS the field can still be found by its placeholder after a value is typed into it. A `label:` selector looks at labels only.
 
 If a `tapOn` selector matches more than one element, it fails immediately and lists the candidates. It never picks the first one implicitly, so an ambiguous selector fails visibly instead of quietly tapping the wrong place. `assertVisible` checks presence only, so it passes when at least one element matches.
+
+When a `tapOn` fails because its selector matched nothing or more than one element, the runner prints up to three lines to try instead, taken from the screen at the moment it failed: `try: tapOn: "Sign in"`. Each one is a selector checked to tap exactly that one element on that screen, and it is kept in the [run record](#run-records) too. An input field is suggested by its `id` or its placeholder, never its label, so what was typed into it is not shown. An image is suggested only when its name matches the selector's, ignoring case, spacing and punctuation, because an image's name is usually an asset name rather than text on the screen. A failed `assertVisible` gets no suggestions: the expected text being missing can mean the app changed, and swapping in similar text would hide the regression.
 
 To resolve an ambiguous match, add a disambiguator to the object form:
 
@@ -96,9 +106,78 @@ The object form needs at least one of `id`, `label`, or `role`; `role`/`index` r
 
 `timeout` is in seconds and defaults to 10 (max 2147483.647, about 24.8 days). You can set it per selector. Values that round to 0ms (e.g. 0.0004s) are rejected.
 
+### Holding an element {#holding-an-element}
+
+A bare `longPressOn` holds for 1000 ms, which is past the point where both platforms read a press as a long press. To hold for a different time, put the selector under `on`:
+
+```yaml
+- longPressOn: "Message"
+- longPressOn: { on: "Message", durationMs: 2500 }
+- longPressOn: { on: { id: "row-3" }, durationMs: 2500 }
+```
+
+On an Android device streaming over the adb fallback, a hold needs android-agent from the same release. An older agent delivers it as a tap and still reports success, so follow `longPressOn` with an assertion on what the hold opens.
+
+`durationMs` goes beside the selector, never inside it. `{ label: "Message", durationMs: 2500 }` is refused, because turning a bare string into `label:` would also change how it matches: `label:` does not look at identifiers.
+
+### Pinch {#pinch}
+
+`pinch` puts two fingers on either side of a center and changes the space between them by `scale`. A `scale` above 1 spreads them apart, which zooms in. Below 1 brings them together, which zooms out. It takes any value from 0.1 to 10 except 1.
+
+```yaml
+- pinch: { on: "Map", scale: 2 }               # zoom in on the element's center
+- pinch: { on: [0.5, 0.4], scale: 0.5 }        # zoom out about a point (0–1)
+- pinch: { on: "Photo", scale: 3, durationMs: 800 }
+```
+
+`on` is a selector or a point. A point is for a screen with nothing in the UI tree to name, such as a map or a canvas. The gesture takes 500 ms by default, at most 60000.
+
+The `scale` is kept exactly and the space between the fingers is what adapts. The fingers spread along whichever axis has more room, and they stay inside the screen. When the center is so close to a corner that even the narrowest spacing does not fit, the step fails and says so.
+
+An Android device streaming over the adb fallback, without a gRPC or scrcpy pointer channel, cannot pinch. The step then fails as an environment failure, not as a failure of the app: the run exits with code 2 unless another flow failed in the app, which makes it 1.
+
+### Hardware buttons {#hardware-buttons}
+
+`pressButton` takes a button name.
+
+| Name | iOS | Android |
+|------|-----|---------|
+| `home` | Yes | Yes |
+| `lock`, `power` | When the device has a power button | Yes (the power key) |
+| `volume_up`, `volume_down` | When the device has volume buttons | Yes |
+| `back`, `recent_apps` | No | Yes |
+
+On iOS, any other button the device's frame declares can be pressed by its name as well, such as `action`.
+
+A flow that presses a button the device lacks fails before its first step, instead of running on to fail one step later at an assertion that would not explain why. When `flow run` knows the platform before it picks a device, from the build in `--build` or from `--platform` with `--parallel`, the flow fails without a device being booted for it, and the other flows still run. A button that depends on the device, such as `lock` on iOS, is checked against the device before the first step. Either way the failure is an environment failure, since the app was never tested: the run exits with code 2 unless another flow failed in the app, which makes it 1. On iOS, use the app's own back control with `tapOn` instead of `back`, or tag the flow and run it only where the button exists.
+
+### Orientation and posture {#orientation-and-posture}
+
+`setOrientation` turns the device to `portrait` or `landscape`. `setPosture` folds a foldable device (`folded`) or opens it (`unfolded`).
+
+```yaml
+- setOrientation: landscape
+- assertVisible: "Landscape layout"
+- setOrientation: portrait
+- setPosture: folded
+- setPosture: unfolded
+```
+
+Both steps wait until the device reports that it is in the requested state. When it already is, they send nothing. If the report does not arrive within the default per-selector wait (`--timeout`, 10 seconds by default), the step ends as an environment failure.
+
+With `landscape`, the device turns to whichever of its two sideways directions it picks. An app locked to portrait is still drawn upright after the device turns, so check the screen after a turn with `assertVisible`. Selectors and coordinates after a turn are measured on the screen as the app draws it. A step that takes only coordinates (`swipe`, `scroll`, `pinch` on a point) reads the app's orientation from the last UI tree it read. If someone turns the device from the dashboard while a flow runs, those steps are placed by the previous orientation until the next tree read.
+
+A foldable on Android 15 or later puts up a "Swipe up to continue" lock screen when it folds. The agent takes it down, so the steps after a fold see the app. A device that was locked before the fold, or one with a PIN, pattern or password, is left locked, so do not set a secure lock on a device you run flows on.
+
+A step the device cannot do ends as an environment failure. `setPosture` fails this way on a device that does not fold. `setOrientation` fails this way on a device that does not report which way it is held: an iOS device with more than one panel, or an Android device streaming over scrcpy without gRPC. With `--parallel`, the worker does not leave the device over this failure, because other flows still run fine on it.
+
 ### Resetting state
 
 `clearState` wipes the app data so every run starts from the same state. It uses `pm clear` on Android and empties the app data container on iOS. The installed binary survives either way, so you can follow `clearState` with `launchApp`.
+
+`tapflow flow run` also resets the device before the flows start, so a run does not begin from an earlier run's data, keychain or permissions. `clearState` is still how a flow resets its app between its own steps. What the run resets is listed under [`tapflow flow run`](/reference/cli#tapflow-flow-run).
+
+If the app is already running, `launchApp` does not restart it: it brings the app forward on whatever screen it was last on. A `launchApp` with [launch arguments](#launch-arguments) is the exception. A flow can then start from a screen an earlier run or a manual test left behind, so a flow that must start from the app's first screen puts `clearState` before `launchApp`. `clearState` stops the app before wiping its data.
 
 ```yaml
 # uses the top-level appId
@@ -107,6 +186,35 @@ The object form needs at least one of `id`, `label`, or `role`; `role`/`index` r
 # names a different bundle
 - clearState: com.other.app
 ```
+
+### Launch arguments {#launch-arguments}
+
+`launchApp` can pass arguments to the app it launches. You can turn on a debug option that only a launch argument enables, such as Firebase DebugView, or change an app flag such as a staging server address, without a new build.
+
+```yaml
+- launchApp:
+    arguments:
+      FIRDebugEnabled: true
+      apiHost: staging.example.com
+      AppleLanguages: [en]
+    env:
+      API_TOKEN: secret-value
+```
+
+| Key | Values | iOS | Android |
+|-----|--------|-----|---------|
+| `arguments` | string, whole number, `true`/`false`, list of strings | Passed after the bundle id as `-key value`. The app reads them with `UserDefaults` and `ProcessInfo.arguments` | Passed as intent extras. The app has to read them with `getIntent().getExtras()` |
+| `env` | string | Set in the app process's environment | Not supported. The step fails if you pass it |
+
+- With arguments or env, the app is stopped and started again even if it is already running, because a running app does not read its launch arguments again.
+- On Android a value's type decides the extra's type: a whole number is an int (a long when it does not fit), `true`/`false` a boolean, a list a string array. Quote a number the app reads as a string, as in `port: "8080"`. On iOS every value arrives as a string.
+- Fractions are refused, because older Android images have no double extra. Quote a fraction to pass it as a string.
+- Write a key without the `-` that iOS adds. A key such as `-FIRDebugEnabled` is refused when the flow loads.
+- Put secrets in `env`. Run records and failure messages show argument values as they are, and env values as `***`.
+- Environment names tapflow depends on are refused: names starting with `DYLD_`, `TAPFLOW_` or `SIMULATOR_`, `HOME`, `TMPDIR` and a few more.
+- Third-party SDKs turn on their debug options differently on each platform. Firebase DebugView, for example, turns on with `FIRDebugEnabled: true` on iOS, but on Android no intent extra turns it on: run `adb shell setprop debug.firebase.analytics.app <package>` on the device instead.
+- The relay and the agent on the device's Mac both need a version that supports launch arguments. If either is older, the step fails rather than launching without them.
+- The relay can add [launch defaults](/reference/configuration#launch-defaults) for the app from `tapflow.config.json`. When the step and the defaults set the same key, the step's value is used. In the run record, the keys of the defaults a launch applied follow the step's own options, without their values: `launchApp(apiHost="staging.example.com"; config: FIRDebugEnabled, env API_TOKEN)`.
 
 ## Running flows
 
@@ -132,14 +240,27 @@ tapflow flow run .tapflow/flows/login.yaml .tapflow/flows/checkout.yaml
 | `--artifacts <dir>` | Failure-screenshot directory (default `.tapflow/artifacts`) |
 | `--timeout <seconds>` | Default per-selector wait (default 10, max 2147483.647) |
 | `--no-record` | Do not record this run on the relay. |
+| `--include-tags <tags>` | Run only flows tagged with at least one of these (comma-separated). |
+| `--exclude-tags <tags>` | Skip flows tagged with any of these (comma-separated). Wins over `--include-tags`. |
 
-The `launchApp` step takes no argument and launches the build passed via `--build`. That keeps the build id out of the flow file, so the same flow runs against a fresh build on every CI run.
+The `launchApp` step names no build and launches the one passed via `--build`. That keeps the build id out of the flow file, so the same flow runs against a fresh build on every CI run.
 
 When the run starts, the runner prints a dashboard link on a `watch this run:` line. Open it to watch, live, the flow driving the device; the watch ends when the run does. In CI the line is not printed (detected from the `CI` environment variable, Jenkins's `JENKINS_URL` or Azure Pipelines' `TF_BUILD`), because the link shows the relay's address and would stay in a public repository's log. How the address is chosen, and who can watch, are the same as for the [MCP server](/automation/mcp-server#watch-the-device), with the `--relay` address in place of `TAPFLOW_RELAY_URL`.
 
+### Choosing flows {#choosing-flows}
+
+A flow that does not fit this run is skipped rather than run. There are two cases.
+
+- **A flow for another app**: with `--build`, each flow's `appId` is compared with that build's bundle id. When they differ, the runner prints both ids, as in `– login (skipped: flow is for com.example.app, build 42 is com.example.app.debug)`, and skips the flow. You can pass a directory that mixes several apps' flows, and only the ones for the build run. A flow with no `appId` runs against any build.
+- **A flow the tags filter out**: `--include-tags smoke,login` runs only flows that carry at least one of the two. `--exclude-tags flaky` skips flows that carry it, and when the two overlap, `--exclude-tags` wins.
+
+A skipped flow does not count as a failure. The last line counts it separately, as in `1/1 flows passed, 1 skipped`. When no flow runs at all, the run stops with exit code `2` before choosing a device, so a run that tested nothing cannot read as a pass. A build id the relay does not have stops the run the same way.
+
+Comparing `appId` needs a token that can read the build: an API-type token (`view, builds:write`). With no token, or a `view` token, the runner prints an `app check skipped` line and runs every flow whatever its `appId`. If you run a flow against a build whose bundle id carries a suffix, such as a debug build (`com.example.app.debug`), set `appId` to that build's id or remove it.
+
 ### Run records {#run-records}
 
-With a token, the runner records the run on the relay: each flow's pass or fail and steps, a screenshot of the screen each flow failed on or ended on, the device it ran on, and the build passed with `--build`. In CI it also records the provider, branch, commit and a link to the CI run. When the relay created the record, the runner prints its id on a `recorded as run` line at the end of the run, followed outside CI by a link to the run's dashboard page. The records are on the dashboard's [Flow Runs](/automation/runs) page.
+With a token, the runner records the run on the relay: each flow's pass, fail or skip, why a flow was skipped, its steps, a screenshot of the screen each flow failed on or ended on, the device it ran on and what it was reset of, and the build passed with `--build`. In CI it also records the provider, branch, commit and a link to the CI run. When the relay created the record, the runner prints its id on a `recorded as run` line at the end of the run, followed outside CI by a link to the run's dashboard page. The records are on the dashboard's [Flow Runs](/automation/runs) page.
 
 - Recording never changes the result or the exit code. If the relay does not answer or refuses the record, the runner prints one warning line and records nothing more for that run. A screenshot the relay cannot take (for example, one over 5 MB) gets its own warning, and the rest of the run is still recorded. At the end of a run it waits at most 10 seconds for the record to finish sending. Capturing a passed flow's last screen takes one screenshot before the next flow starts, at most 5 seconds.
 - While recording, the runner also sends each flow's video. It cuts the device stream it already receives, so a flow never waits on the video being sent. On iOS it asks the agent for an H.264 stream for this, and when the agent is set to send JPEG (`TAPFLOW_IOS_CODEC=jpeg`) no video is kept. If video cannot be sent, the runner prints one warning line and the record carries on. At the end of a run the record is sent first, and video gets what is left of the 10 seconds. The relay keeps a passed flow's video for 3 days by default, and when all videos together pass 20 GB it removes passed flows' videos first, oldest first.
@@ -163,7 +284,7 @@ Distinguishing `1` from `2` matters: a product failure (`1`) and an infrastructu
 
 A run cancelled while its flows are running leaves its session and, when it is being recorded, marks the record cancelled before it exits. A second signal exits at once.
 
-A failed flow leaves a screenshot from the point of failure in the artifacts directory, and with `--junit` each flow is recorded as one `testcase`.
+A failed flow leaves a screenshot from the point of failure in the artifacts directory, and with `--junit` each flow is recorded as one `testcase`. A skipped flow is a `testcase` with `<skipped>`.
 
 ## File location convention
 

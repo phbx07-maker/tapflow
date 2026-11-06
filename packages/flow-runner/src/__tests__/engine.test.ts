@@ -2,7 +2,9 @@ import { describe, it, expect, vi } from 'vitest'
 import type { UIElement } from '@tapflowio/agent-core'
 import { runFlow, type FlowDriver } from '../engine.js'
 import { parseFlow } from '../schema.js'
-import { EnvironmentStepError, TransientQueryError } from '../errors.js'
+import { DeviceLacksError, EnvironmentStepError, TransientQueryError } from '../errors.js'
+import type { PinchFingers } from '../engine.js'
+import type { ChromeButton, ChromeData } from '@tapflowio/protocol'
 
 const el = (over: Partial<UIElement>): UIElement => ({
   role: 'button',
@@ -26,17 +28,62 @@ function fakeDriver(trees: UIElement[][]): FlowDriver & { calls: Array<[string, 
     inputText: vi.fn(async (text: string) => { calls.push(['inputText', text]) }),
     pressKey: vi.fn(async (code: string) => { calls.push(['pressKey', code]) }),
     openUrl: vi.fn(async (url: string) => { calls.push(['openUrl', url]) }),
-    launchApp: vi.fn(async () => { calls.push(['launchApp']) }),
+    launchApp: vi.fn(async (options?: unknown) => { calls.push(options === undefined ? ['launchApp'] : ['launchApp', options]) }),
     clearState: vi.fn(async (appId: string) => { calls.push(['clearState', appId]) }),
     screenshot: vi.fn(async () => Buffer.from('PNG')),
+    pressButton: vi.fn(async (name: string) => { calls.push(['pressButton', name]) }),
+    longPress: vi.fn(async (x: number, y: number, durationMs: number) => { calls.push(['longPress', x, y, durationMs]) }),
+    pinch: vi.fn(async (start: PinchFingers, end: PinchFingers, durationMs: number) => { calls.push(['pinch', start, end, durationMs]) }),
+    setOrientation: vi.fn(async (orientation: string, timeoutMs: number) => { calls.push(['setOrientation', orientation, timeoutMs]) }),
+    setPosture: vi.fn(async (posture: string, timeoutMs: number) => { calls.push(['setPosture', posture, timeoutMs]) }),
   }
 }
+
+const chromeButton = (name: string, usage: number): ChromeButton => ({
+  name, accessibilityTitle: name, anchor: 'left', onTop: false,
+  normalOffset: { x: 0, y: 0 }, rolloverOffset: { x: 0, y: 0 }, buttonW: 1, buttonH: 1, usagePage: 12, usage,
+})
+
+const iosChrome = (...buttons: ChromeButton[]): ChromeData => ({
+  framePng: '', bezelWidth: 1, bezelHeight: 1, compositeWidth: 1, compositeHeight: 1,
+  padding: { left: 0, right: 0, top: 0, bottom: 0 }, screenRect: { x: 0, y: 0, width: 1, height: 1 },
+  screenCornerRadius: 0, logicalWidth: 1, logicalHeight: 1, buttons,
+})
 
 const OPTS = { pollIntervalMs: 1, defaultTimeoutMs: 20 }
 
 const flowOf = (yaml: string) => parseFlow(yaml, 'test.yaml')
 
 describe('runFlow', () => {
+  // #1047. The step's name is what a run record and a failure message show: argument values yes, env values never.
+  it('launches with the step\'s options and names them without env values', async () => {
+    const driver = fakeDriver([[el({ label: 'Home' })]])
+    const result = await runFlow(flowOf('steps:\n  - launchApp: { arguments: { flag: true, host: s.example.com }, env: { TOKEN: hunter2 } }\n'), driver, OPTS)
+    expect(driver.calls[0]).toEqual(['launchApp', { arguments: { flag: true, host: 's.example.com' }, env: { TOKEN: 'hunter2' } }])
+    const name = result.steps[0]!.name
+    expect(name).toBe('launchApp(flag=true, host="s.example.com", env TOKEN=***)')
+    expect(JSON.stringify(result)).not.toContain('hunter2')
+  })
+
+  // #1047, PR 2. The relay's per-app defaults are applied outside the YAML, so the run record names them — keys only,
+  // since the relay sends no values back — or the same flow's result would depend on a config nobody can see.
+  it.each([
+    ['a plain launch', 'steps:\n  - launchApp\n', 'launchApp(config: a, b, env LOG_LEVEL)'],
+    ['a launch whose own keys overlap the defaults', 'steps:\n  - launchApp: { arguments: { b: 3 } }\n', 'launchApp(b=3; config: a, env LOG_LEVEL)'],
+  ])('names the defaults the relay added to %s', async (_, yaml, expected) => {
+    const driver = fakeDriver([[el({ label: 'Home' })]])
+    vi.mocked(driver.launchApp).mockResolvedValue({ arguments: ['a', 'b'], env: ['LOG_LEVEL'] })
+    const result = await runFlow(flowOf(yaml), driver, OPTS)
+    expect(result.steps[0]!.name).toBe(expected)
+  })
+
+  it('keeps the plain name when nothing was applied, and when a driver answers nothing', async () => {
+    const driver = fakeDriver([[el({ label: 'Home' })]])
+    vi.mocked(driver.launchApp).mockResolvedValue({ arguments: [], env: [] })
+    expect((await runFlow(flowOf('steps:\n  - launchApp\n'), driver, OPTS)).steps[0]!.name).toBe('launchApp')
+    expect((await runFlow(flowOf('steps:\n  - launchApp\n'), fakeDriver([[el({ label: 'Home' })]]), OPTS)).steps[0]!.name).toBe('launchApp')
+  })
+
   it('taps the center of the matched element frame', async () => {
     const driver = fakeDriver([[el({ label: '로그인', frame: { x: 0.2, y: 0.8, width: 0.6, height: 0.1 } })]])
     const result = await runFlow(flowOf('steps:\n  - tapOn: "로그인"\n'), driver, OPTS)
@@ -77,6 +124,228 @@ describe('runFlow', () => {
     expect(result.failureMessage).toMatch(/2 elements match/)
     expect(result.failureMessage).toMatch(/add an index or a more specific role\/label/)
     expect(driver.tap).not.toHaveBeenCalled()
+  })
+
+  // B2: a tapOn that misses carries lines to try, from the screen it missed on.
+  it('attaches suggestions to a tapOn that matched nothing, from the last screen it saw', async () => {
+    const driver = fakeDriver([[el({ label: 'Sign in' }), el({ label: 'Help', role: 'text' })]])
+    const result = await runFlow(flowOf('steps:\n  - tapOn: "Sign inn"\n'), driver, OPTS)
+    expect(result.status).toBe('failed')
+    expect(result.steps[0]!.suggestions).toEqual([{ yaml: 'tapOn: "Sign in"', element: { role: 'button', label: 'Sign in' } }])
+  })
+
+  it('attaches the matches, told apart, to a tapOn that matched several', async () => {
+    const driver = fakeDriver([[el({ label: '삭제' }), el({ label: '삭제', role: 'cell' })]])
+    const result = await runFlow(flowOf('steps:\n  - tapOn: "삭제"\n'), driver, OPTS)
+    expect(result.steps[0]!.suggestions?.map((x) => x.yaml)).toEqual([
+      'tapOn: { label: "삭제", role: "button" }', 'tapOn: { label: "삭제", role: "cell" }',
+    ])
+  })
+
+  it('suggests nothing for an assertVisible that misses: the app may be what is wrong', async () => {
+    const driver = fakeDriver([[el({ label: 'Pay now' })]])
+    const result = await runFlow(flowOf('steps:\n  - assertVisible: "Pay nw"\n'), driver, OPTS)
+    expect(result.status).toBe('failed')
+    expect(result.steps[0]).not.toHaveProperty('suggestions')
+  })
+
+  it('suggests nothing when the screen was read and then the query itself failed', async () => {
+    // The selector is not what failed: the last tree seen is no evidence about it.
+    let calls = 0
+    const driver = fakeDriver([])
+    driver.queryUITree = vi.fn(async () => {
+      if (calls++ === 0) return [el({ label: 'Sign in' })]
+      throw new Error('session ended')
+    })
+    const result = await runFlow(flowOf('steps:\n  - tapOn: "Sign inn"\n'), driver, OPTS)
+    expect(result.status).toBe('failed')
+    expect(result.steps[0]).not.toHaveProperty('suggestions')
+  })
+
+  it('suggests nothing when no screen was ever read', async () => {
+    const driver = fakeDriver([])
+    driver.queryUITree = vi.fn(async () => { throw new TransientQueryError('agent busy') })
+    const result = await runFlow(flowOf('steps:\n  - tapOn: "Sign in"\n'), driver, OPTS)
+    expect(result.failureKind).toBe('environment')
+    expect(result.steps[0]).not.toHaveProperty('suggestions')
+  })
+
+  describe('launchApp waits for the app\'s screen to hold still', () => {
+    const SLOW = { pollIntervalMs: 500, defaultTimeoutMs: 10_000 }
+    // Runs a flow under fake timers. `reads` answers each tree query in turn (the last repeats); a function is
+    // called instead, so a test can throw or spend time. Returns when each query started and when the swipe went.
+    async function launchThenScroll(reads: Array<UIElement[] | (() => UIElement[])>) {
+      vi.useFakeTimers()
+      try {
+        const t0 = Date.now()
+        const queries: number[] = []
+        let swipeAt = -1
+        const driver = fakeDriver([])
+        let i = 0
+        driver.queryUITree = vi.fn(async () => {
+          queries.push(Date.now() - t0)
+          const r = reads[Math.min(i++, reads.length - 1)]!
+          return typeof r === 'function' ? r() : r
+        })
+        driver.swipe = vi.fn(async () => { swipeAt = Date.now() - t0 })
+        const run = runFlow(flowOf('steps:\n  - launchApp\n  - scroll: down\n'), driver, SLOW)
+        await vi.advanceTimersByTimeAsync(20_000)
+        const result = await run
+        return { result, queries, swipeAt }
+      } finally {
+        vi.useRealTimers()
+      }
+    }
+    const screen = [el({ label: 'Home' }), el({ label: 'Settings', identifier: 'settings' })]
+
+    // Seen on iOS: a scroll sent right after launch was acknowledged and dropped by the app, 5 of 5.
+    it('sends the next step once the same screen has read for a second, counted from when it was first read', async () => {
+      const { result, queries, swipeAt } = await launchThenScroll([screen])
+      expect(result.status).toBe('passed')
+      // Reads 500 ms apart: the second is only 500 ms after the first, so it is the third that confirms.
+      expect(queries).toEqual([0, 500, 1000])
+      expect(swipeAt).toBe(1000)
+    })
+
+    // Measured on a Flutter iOS app: the first tree that reads is its splash, one element.
+    it('does not take a splash for the screen when the screen follows it', async () => {
+      const { queries, swipeAt } = await launchThenScroll([[el({ label: 'splash' })], screen])
+      expect(queries).toEqual([0, 500, 1000, 1500])
+      expect(swipeAt).toBe(1500)
+    })
+
+    it('compares role, label and identifier, not where things are drawn', async () => {
+      let x = 0
+      const moving = () => [el({ label: 'donut', frame: { x: (x = (x + 0.1) % 0.5), y: 0, width: 0.1, height: 0.1 } })]
+      const { swipeAt } = await launchThenScroll([moving])
+      expect(swipeAt).toBe(1000)
+    })
+
+    it('treats a label that changes as a different screen', async () => {
+      const relabelled = [el({ label: 'Home' }), el({ label: 'Settings', identifier: 'other' })]
+      const { swipeAt } = await launchThenScroll([screen, relabelled, relabelled, relabelled])
+      expect(swipeAt).toBe(1500)
+    })
+
+    // A game, canvas or WebView-only screen has nothing in the tree and is up all the same.
+    it('takes an empty tree that holds still as a screen, instead of waiting out the timeout', async () => {
+      const { result, swipeAt } = await launchThenScroll([[]])
+      expect(result.status).toBe('passed')
+      expect(swipeAt).toBe(1000)
+    })
+
+    it('lets a failed read neither confirm nor reset the screen', async () => {
+      const notUp = () => { throw new TransientQueryError('not up yet') }
+      const { swipeAt } = await launchThenScroll([screen, notUp, screen])
+      expect(swipeAt).toBe(1000)
+    })
+
+    it('stops waiting 3 s after the first read on a screen that never holds still', async () => {
+      let n = 0
+      const ticking = () => [el({ label: `00:0${n++}` })]
+      const { result, swipeAt } = await launchThenScroll([ticking])
+      expect(result.status).toBe('passed')
+      expect(swipeAt).toBe(3000)
+    })
+
+    // An Android dump takes ~2.5 s by itself.
+    it('does not add the poll interval after a read that already took longer', async () => {
+      const slowDump = () => { vi.advanceTimersByTime(2500); return screen }
+      const { queries, swipeAt } = await launchThenScroll([slowDump])
+      expect(queries).toEqual([0, 2500])
+      expect(swipeAt).toBe(5000)
+    })
+
+    // A slow emulator: the confirming dump takes longer than the cap's margin. It must be allowed to finish and count,
+    // rather than be cut off at the cap. Real timers: `AbortSignal.timeout` does not follow vitest's fake clock.
+    it('lets a read that ends past the cap confirm the screen', async () => {
+      let aborted = false
+      let reads = 0
+      const driver = fakeDriver([])
+      driver.queryUITree = vi.fn((signal?: AbortSignal) => {
+        if (reads++ === 0) return Promise.resolve(screen)
+        return new Promise<UIElement[]>((resolve, reject) => {
+          const t = setTimeout(() => resolve(screen), 3500)
+          signal?.addEventListener('abort', () => {
+            aborted = true
+            clearTimeout(t)
+            reject(new TransientQueryError('aborted'))
+          })
+        })
+      })
+      const result = await runFlow(flowOf('steps:\n  - launchApp\n'), driver, SLOW)
+      expect(result.status).toBe('passed')
+      expect(aborted).toBe(false)
+      expect(reads).toBe(2)
+    }, 10_000)
+
+    it('goes on after the timeout when no read ever succeeds, without failing', async () => {
+      const { result, swipeAt } = await launchThenScroll([() => { throw new TransientQueryError('not up yet') }])
+      expect(result.status).toBe('passed')
+      expect(swipeAt).toBe(10_000)
+    })
+
+    it('leaves a failing tree query to the next step to report', async () => {
+      const driver = fakeDriver([])
+      driver.queryUITree = vi.fn(async () => { throw new Error('Session not found') })
+      const result = await runFlow(flowOf('steps:\n  - launchApp\n'), driver, OPTS)
+      expect(result.status).toBe('passed')
+    })
+  })
+
+  describe('a query cut off at the deadline', () => {
+    // The runner aborts its own in-flight query when the step's time is up. That names nothing that failed.
+    const hangingAfter = (tree: UIElement[]) => {
+      let calls = 0
+      return vi.fn(async (signal?: AbortSignal) => {
+        if (calls++ === 0) return tree
+        return new Promise<UIElement[]>((_, reject) => signal?.addEventListener('abort', () =>
+          reject(new TransientQueryError('ui-tree query failed: The operation was aborted due to timeout'))))
+      })
+    }
+
+    it('is left out of a selector miss on a screen that was read', async () => {
+      const driver = fakeDriver([])
+      driver.queryUITree = hangingAfter([el({ label: 'Other' })])
+      const result = await runFlow(flowOf('steps:\n  - tapOn: "Sign in"\n'), driver, { pollIntervalMs: 1, defaultTimeoutMs: 50 })
+      expect(result.failureKind).toBe('product')
+      expect(result.failureMessage).not.toMatch(/last query error/)
+    })
+
+    it('stays when no screen was ever read — then it is the finding', async () => {
+      const driver = fakeDriver([])
+      driver.queryUITree = vi.fn((signal?: AbortSignal) => new Promise<UIElement[]>((_, reject) => signal?.addEventListener('abort', () =>
+        reject(new TransientQueryError('ui-tree query failed: The operation was aborted due to timeout')))))
+      const result = await runFlow(flowOf('steps:\n  - tapOn: "Sign in"\n'), driver, { pollIntervalMs: 1, defaultTimeoutMs: 50 })
+      expect(result.failureKind).toBe('environment')
+      expect(result.failureMessage).toMatch(/aborted due to timeout/)
+    })
+
+    it('does not hide a real error seen before it', async () => {
+      let calls = 0
+      const driver = fakeDriver([])
+      driver.queryUITree = vi.fn(async (signal?: AbortSignal) => {
+        const n = calls++
+        if (n === 0) return [el({ label: 'Other' })]
+        if (n === 1) throw new TransientQueryError('agent busy')
+        return new Promise<UIElement[]>((_, reject) => signal?.addEventListener('abort', () =>
+          reject(new TransientQueryError('ui-tree query failed: The operation was aborted due to timeout'))))
+      })
+      const result = await runFlow(flowOf('steps:\n  - tapOn: "Sign in"\n'), driver, { pollIntervalMs: 1, defaultTimeoutMs: 50 })
+      expect(result.failureMessage).not.toMatch(/aborted/)
+      expect(result.failureMessage).toMatch(/last query error: agent busy/)
+    })
+  })
+
+  // A2: the name watchers see drops what a step types, the URL it opens and a key that types a character.
+  it('names each step for watchers without what it types', async () => {
+    const marks: Record<string, unknown>[] = []
+    const driver = fakeDriver([[el({ label: 'ok' })]])
+    await runFlow(flowOf('steps:\n  - inputText: "hunter2"\n  - openUrl: "myapp://reset?token=s3cret"\n  - pressKey: KeyA\n  - pressKey: NumpadComma\n  - pressKey: NumpadStar\n  - pressKey: Enter\n  - tapOn: "ok"\n'), driver, { ...OPTS, onStep: (m) => marks.push(m) })
+    expect(marks.filter((m) => m['phase'] === 'start').map((m) => m['label'])).toEqual([
+      'inputText (7 chars)', 'openUrl', 'pressKey(character)', 'pressKey(character)', 'pressKey(character)', 'pressKey(Enter)', 'tapOn("ok")',
+    ])
+    expect(JSON.stringify(marks.map((m) => m['label']))).not.toMatch(/hunter2|s3cret/)
   })
 
   it('disambiguates a shared label by role', async () => {
@@ -544,10 +813,172 @@ describe('runFlow onStep (the run video\'s timeline)', () => {
       pollIntervalMs: 1, defaultTimeoutMs: 20, onStep: (m) => marks.push(m),
     })
     expect(marks).toEqual([
-      { index: 0, name: expect.any(String), phase: 'start' },
+      { index: 0, name: expect.any(String), phase: 'start', label: 'pressKey(Enter)' },
       { index: 0, name: expect.any(String), phase: 'end', status: 'passed' },
-      { index: 1, name: expect.any(String), phase: 'start' },
+      { index: 1, name: expect.any(String), phase: 'start', label: 'openUrl' },
       { index: 1, name: expect.any(String), phase: 'end', status: 'failed' },
     ])
+  })
+})
+
+describe('runFlow — hardware buttons, long press and pinch', () => {
+  it('presses a button by name', async () => {
+    const driver = fakeDriver([[]])
+    const result = await runFlow(flowOf('steps:\n  - pressButton: home\n'), driver, OPTS)
+    expect(result.status).toBe('passed')
+    expect(driver.calls).toEqual([['pressButton', 'home']])
+  })
+
+  it('waits for the element, then holds its center for the step\'s time', async () => {
+    const driver = fakeDriver([[], [el({ label: 'Save' })]])
+    const result = await runFlow(flowOf('steps:\n  - longPressOn: { on: "Save", durationMs: 1500 }\n'), driver, { ...OPTS, defaultTimeoutMs: 1000 })
+    expect(result.status).toBe('passed')
+    expect(driver.calls).toEqual([['longPress', 0.5, 0.55, 1500]])
+    expect(result.steps[0]!.name).toBe('longPressOn("Save", 1500ms)')
+  })
+
+  // The scale is what the person meant, so it is kept exactly; the spacing is what adapts to the screen.
+  it('pinches about the element\'s center by exactly the scale, fingers mirrored and on the screen', async () => {
+    for (const [yaml, scale] of [['scale: 2', 2], ['scale: 0.5', 0.5], ['scale: 10', 10]] as const) {
+      const driver = fakeDriver([[el({ label: 'Map', frame: { x: 0.2, y: 0.3, width: 0.6, height: 0.4 } })]])
+      const result = await runFlow(flowOf(`steps:\n  - pinch: { on: Map, ${yaml} }\n`), driver, OPTS)
+      expect(result.status).toBe('passed')
+      const [, start, end, ms] = driver.calls[0] as [string, PinchFingers, PinchFingers, number]
+      expect(ms).toBe(500)
+      const gap = (f: PinchFingers) => Math.hypot(f[1][0] - f[0][0], f[1][1] - f[0][1])
+      expect(gap(end) / gap(start)).toBeCloseTo(scale, 6)
+      for (const f of [start, end]) {
+        expect((f[0][0] + f[1][0]) / 2).toBeCloseTo(0.5, 6)
+        expect((f[0][1] + f[1][1]) / 2).toBeCloseTo(0.5, 6)
+        for (const [x, y] of f) for (const v of [x, y]) expect(v >= 0 && v <= 1).toBe(true)
+      }
+    }
+  })
+
+  it('fits the fingers to a point near an edge by spreading them along the other axis', async () => {
+    const driver = fakeDriver([[]])
+    const result = await runFlow(flowOf('steps:\n  - pinch: { on: [0.95, 0.5], scale: 3 }\n'), driver, OPTS)
+    expect(result.status).toBe('passed')
+    const [, start, end] = driver.calls[0] as [string, PinchFingers, PinchFingers]
+    for (const f of [start, end]) for (const [x, y] of f) {
+      expect(x).toBeCloseTo(0.95, 6)
+      expect(y >= 0 && y <= 1).toBe(true)
+    }
+  })
+
+  it('fails a pinch it cannot fit on the screen, and says why, without touching the device', async () => {
+    const driver = fakeDriver([[]])
+    const result = await runFlow(flowOf('steps:\n  - pinch: { on: [0.99, 0.01], scale: 2 }\n'), driver, OPTS)
+    expect(result.status).toBe('failed')
+    expect(result.failureMessage).toMatch(/too close to the edge of the screen/)
+    expect(driver.calls).toEqual([])
+  })
+
+  it('names the steps for watchers', async () => {
+    const marks: Record<string, unknown>[] = []
+    const driver = fakeDriver([[el({ label: 'Map' })]])
+    await runFlow(flowOf('steps:\n  - pressButton: volume_up\n  - longPressOn: Map\n  - pinch: { on: Map, scale: 2 }\n  - pinch: { on: [0.5, 0.5], scale: 0.5 }\n'), driver, { ...OPTS, onStep: (m) => marks.push(m) })
+    expect(marks.filter((m) => m['phase'] === 'start').map((m) => m['label'])).toEqual([
+      'pressButton(volume_up)', 'longPressOn("Map", 1000ms)', 'pinch("Map", ×2)', 'pinch([0.5,0.5], ×0.5)',
+    ])
+  })
+})
+
+// D1: a flow pressing a button the device lacks is refused before its first step, rather than answered with a press
+// that did nothing and failed one step later under the wrong name.
+describe('runFlow — a button the device lacks', () => {
+  const backFlow = 'steps:\n  - tapOn: ok\n  - pressButton: back\n  - assertVisible: Home\n'
+
+  it('refuses a platform\'s missing button before anything reaches the device', async () => {
+    const driver = fakeDriver([[el({ label: 'ok' })]])
+    const result = await runFlow(flowOf(backFlow), driver, { ...OPTS, platform: 'ios' })
+    expect(result.status).toBe('failed')
+    expect(result.failureKind).toBe('environment')
+    expect(result.failedBeforeRun).toBe(true)
+    expect(result.failureMessage).toMatch(/^pressButton\(back\): iOS has no "back" button/)
+    expect(result.steps.map((s) => s.status)).toEqual(['skipped', 'failed', 'skipped'])
+    expect(driver.calls).toEqual([])
+    expect(driver.screenshot).not.toHaveBeenCalled()
+  })
+
+  it('runs the same flow where the button exists', async () => {
+    const driver = fakeDriver([[el({ label: 'ok' }), el({ label: 'Home' })]])
+    const result = await runFlow(flowOf(backFlow), driver, { ...OPTS, platform: 'android' })
+    expect(result.status).toBe('passed')
+    expect(result.failedBeforeRun).toBeUndefined()
+  })
+
+  it('asks an iOS device\'s chrome about a button that depends on it', async () => {
+    const has = fakeDriver([[]])
+    has.chrome = vi.fn(async () => iosChrome(chromeButton('power', 48)))
+    expect((await runFlow(flowOf('steps:\n  - pressButton: lock\n'), has, { ...OPTS, platform: 'ios' })).status).toBe('passed')
+
+    const lacks = fakeDriver([[]])
+    lacks.chrome = vi.fn(async () => iosChrome(chromeButton('power', 0)))
+    const refused = await runFlow(flowOf('steps:\n  - pressButton: lock\n'), lacks, { ...OPTS, platform: 'ios' })
+    expect(refused.failureMessage).toMatch(/this device has no "lock" button/)
+    expect(refused.failedBeforeRun).toBe(true)
+    expect(lacks.calls).toEqual([])
+  })
+
+  it('fails as the environment when the device never says which buttons it has', async () => {
+    const driver = fakeDriver([[]])
+    driver.chrome = vi.fn(async () => null)
+    const result = await runFlow(flowOf('steps:\n  - pressButton: volume_up\n'), driver, { ...OPTS, platform: 'ios' })
+    expect(result.failureKind).toBe('environment')
+    expect(result.failureMessage).toMatch(/did not report its buttons/)
+    // Not the flow's fault, so not marked as one: a device that will not describe itself may be a device to leave.
+    expect(result.failedBeforeRun).toBeUndefined()
+    expect(driver.calls).toEqual([])
+  })
+
+  it('marks the press it could not check, not an earlier one that needed no checking', async () => {
+    const driver = fakeDriver([[]])
+    driver.chrome = vi.fn(async () => null)
+    const result = await runFlow(flowOf('steps:\n  - pressButton: home\n  - pressButton: volume_up\n'), driver, { ...OPTS, platform: 'ios' })
+    expect(result.steps.map((s) => s.status)).toEqual(['skipped', 'failed'])
+  })
+
+  // A session that ends while its chrome is awaited is a result for this flow, so the run can record it and go on.
+  it('reports a session lost while asking for the chrome as the flow\'s environment failure, not a rejection', async () => {
+    const driver = fakeDriver([[]])
+    driver.chrome = vi.fn(async () => { throw new Error('device chrome failed: the relay ended this session') })
+    const result = await runFlow(flowOf('steps:\n  - pressButton: lock\n'), driver, { ...OPTS, platform: 'ios' })
+    expect(result).toMatchObject({ status: 'failed', failureKind: 'environment' })
+    expect(result.failureMessage).toMatch(/could not be checked: device chrome failed: the relay ended this session/)
+    expect(result.failedBeforeRun).toBeUndefined()
+  })
+
+  it('does not ask the chrome for a flow that presses nothing, nor check a platform it has no table for', async () => {
+    const driver = fakeDriver([[el({ label: 'ok' })]])
+    driver.chrome = vi.fn(async () => null)
+    expect((await runFlow(flowOf('steps:\n  - tapOn: ok\n'), driver, { ...OPTS, platform: 'ios' })).status).toBe('passed')
+    expect((await runFlow(flowOf('steps:\n  - pressButton: back\n'), driver, { ...OPTS, platform: 'tvos' })).status).toBe('passed')
+    expect((await runFlow(flowOf('steps:\n  - pressButton: back\n'), driver, OPTS)).status).toBe('passed')
+    expect(driver.chrome).not.toHaveBeenCalled()
+  })
+})
+
+describe('runFlow — orientation and posture', () => {
+  it('asks the driver to turn and fold, with the step timeout, and names the steps', async () => {
+    const driver = fakeDriver([[]])
+    const result = await runFlow(flowOf('steps:\n  - setOrientation: landscape\n  - setPosture: unfolded\n'), driver, OPTS)
+    expect(result.status).toBe('passed')
+    expect(driver.calls).toEqual([['setOrientation', 'landscape', 20], ['setPosture', 'unfolded', 20]])
+    expect(result.steps.map((s) => s.name)).toEqual(['setOrientation(landscape)', 'setPosture(unfolded)'])
+  })
+
+  // A device that cannot fold is not a broken device: the flow fails as the environment's, and the device is kept.
+  it('marks a step the device cannot do as deviceLacks, and an ordinary environment failure not', async () => {
+    const lacks = fakeDriver([[]])
+    lacks.setPosture = vi.fn(async () => { throw new DeviceLacksError('setPosture: no postures') })
+    const a = await runFlow(flowOf('steps:\n  - setPosture: folded\n'), lacks, OPTS)
+    expect(a).toMatchObject({ status: 'failed', failureKind: 'environment', deviceLacks: true })
+
+    const broken = fakeDriver([[]])
+    broken.setOrientation = vi.fn(async () => { throw new EnvironmentStepError('did not turn') })
+    const b = await runFlow(flowOf('steps:\n  - setOrientation: landscape\n'), broken, OPTS)
+    expect(b.failureKind).toBe('environment')
+    expect(b.deviceLacks).toBeUndefined()
   })
 })

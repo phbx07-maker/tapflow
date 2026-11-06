@@ -28,6 +28,8 @@ export const queryKeys = {
   run: (id: string) => ['runs', 'detail', id] as const,
   /** A flow's video, loaded when someone asks to play it. */
   runVideo: (id: string, idx: number) => ['runs', 'video', id, idx] as const,
+  /** Whether the relay holds any run at all. Refreshed on mount and window focus: runs are written by the CLI, never by a dashboard mutation. */
+  anyRun: ['runs', 'any'] as const,
 }
 
 /**
@@ -135,7 +137,7 @@ export async function createApp(data: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   })
-  if (res.status === 409) return { error: 'App with this bundle ID and platform already exists' }
+  if (res.status === 409) return { error: 'App with this bundle ID already exists' }
   if (!res.ok) return null
   return res.json()
 }
@@ -152,6 +154,29 @@ async function throwIfRefused(res: Response): Promise<void> {
   // `null` is valid JSON, so the body can parse and still have no fields.
   const body = await res.json().catch(() => null) as { error?: string } | null
   throw new ForbiddenError(body?.error ?? 'You do not have permission to do this')
+}
+
+/** What a person sets in Edit build (#1084). `null` for a version or build number goes back to the build file's. */
+export interface BuildEdit {
+  version_label: string | null
+  version_name: string | null
+  build_number: string | null
+}
+
+/** Saves Edit build. Throws `ForbiddenError` with the relay's words for a refusal, and an `Error` carrying the relay's
+ *  message for anything else it refuses, so the dialog can say it. */
+export async function updateBuildDetails(id: number, edit: BuildEdit): Promise<void> {
+  const res = await fetch(`/api/v1/builds/${id}`, {
+    method: 'PATCH',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(edit),
+  })
+  await throwIfRefused(res)
+  if (!res.ok) {
+    const body = await res.json().catch(() => null) as { error?: string } | null
+    throw new Error(body?.error ?? `Could not save the build (${res.status})`)
+  }
 }
 
 export async function updateBuildStatus(
@@ -240,6 +265,13 @@ function runsSignal(signal?: AbortSignal): AbortSignal {
  * shorter table keeps Newer / Older close — GitHub Actions' run list is 25 too.
  */
 export const RUNS_PAGE_SIZE = 25
+
+/** Whether any run is recorded, from every source. Throws when it cannot be asked — a failure is not "no". */
+export async function hasAnyRun(signal?: AbortSignal): Promise<boolean> {
+  const res = await fetch('/api/v1/runs?limit=1', { credentials: 'include', signal: runsSignal(signal) })
+  if (!res.ok) throw new Error(`GET /api/v1/runs failed with ${res.status}`)
+  return ((await res.json()) as RunPage).items.length > 0
+}
 
 export async function getRuns(filters: RunFilters, cursor: RunCursor, signal?: AbortSignal): Promise<RunPage> {
   const params = new URLSearchParams()

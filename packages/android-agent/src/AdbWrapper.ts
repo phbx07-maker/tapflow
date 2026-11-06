@@ -1,7 +1,25 @@
 import type { Device } from '@tapflowio/agent-core'
 import { parseCornerRadius, parseDisplayMetrics, type DisplayMetrics } from './displayMetrics.js'
-import { PlatformError, ValidationError } from '@tapflowio/agent-core'
+import { PlatformError, ValidationError, createLogger } from '@tapflowio/agent-core'
+import { createHash } from 'crypto'
+import { readFileSync } from 'fs'
+import path from 'path'
+import { fileURLToPath } from 'url'
 import { defaultRunner, type AdbRunner } from './adb.js'
+import type { LaunchOptions } from '@tapflowio/protocol'
+import { hasLaunchOptions } from '@tapflowio/protocol/launch'
+import { androidLaunchExtras } from './launchExtras.js'
+import { parseKeyguard } from './postures.js'
+
+const logger = createLogger('android-agent:adb-wrapper')
+
+// The tree dump that reads a screen which never goes idle (`uidump/src/.../TreeDump.java`, built by
+// `scripts/build-uidump.sh`). Resolved from `dist/` and `src/` alike.
+const UIDUMP_JAR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/tapflow-uidump.jar')
+// How long the dump waits for the screen to go quiet before reading it anyway. `uiautomator dump` asks for a second
+// of quiet and fails after ten; this asks for 300 ms and reads the screen as it is after a second.
+const UIDUMP_IDLE_MS = 1000
+const UIDUMP_TIMEOUT_SEC = 4
 
 // Encode text for `adb shell input text`: space → %s, literal % → \% (so a
 // user's "%s" isn't re-expanded to a space), and backslash-escape the other
@@ -27,9 +45,27 @@ export class StorageFullError extends ValidationError {
   }
 }
 
+// How long `am start -W` may wait for the launched app's first frame, and the resolve call before it: together under
+// MCP's 15 s launch deadline, with room for a monkey fallback.
+const AM_START_WAIT_SEC = 10
+const RESOLVE_WAIT_SEC = 3
+
+/** Each adb call of a device list re-read (#1085). `adb devices` answers in about 10 ms and `emu avd name` and `getprop`
+ *  in well under a second; this is only there so a wedged emulator cannot hold the re-read for ever. */
+const PEEK_CALL_TIMEOUT_MS = 10_000
+
 export class AdbWrapper {
   // avdId ("avd:<name>") → ADB serial ("emulator-5554")
   private readonly serialMap = new Map<string, string>()
+  // Per serial: whether the tree dump jar is on the device (one push per agent run), and devices whose image lacks
+  // the classes it needs, which go straight to `uiautomator dump` from then on.
+  private readonly uidumpPushed = new Map<string, Promise<string | undefined>>()
+  private readonly uidumpUnsupported = new Set<string>()
+  private uidumpDevicePath?: string
+  // One dump at a time per device: both dumps connect a UiAutomation, and a second one connecting while the first is
+  // up fails ("UiAutomationService … already registered", measured 2 of 3 with three at once). A dashboard read during
+  // a flow's is enough to get there.
+  private readonly dumpQueue = new Map<string, Promise<unknown>>()
 
   constructor(private readonly runner: AdbRunner = defaultRunner) {}
 
@@ -63,15 +99,40 @@ export class AdbWrapper {
       }
     }
 
+    return this.describe(avdNames, bootedMap)
+  }
+
+  /**
+   * The same list as `listDevices`, without syncing `serialMap` (#1085). That sync is part of how a boot learns which
+   * emulator it launched, and a re-read every 30 s running into a boot's own bookkeeping would move it under it. Each
+   * serial here comes from this read's `adb devices` instead.
+   */
+  async peekDevices(): Promise<Device[]> {
+    // Bounded, unlike the boot path: the watcher runs one read at a time, so a read stuck on a wedged emulator's
+    // console or an offline device's shell would otherwise stop every later re-read for the life of the agent.
+    const run = (...args: string[]) => this.runner.execBounded?.(PEEK_CALL_TIMEOUT_MS, ...args) ?? this.runner.exec(...args)
+    const [avdNames, bootedMap] = await Promise.all([
+      this.runner.listAvds(),
+      this.getBootedAvdMap(run),
+    ])
+    return this.describe(avdNames, bootedMap, run)
+  }
+
+  private async describe(
+    avdNames: string[],
+    bootedMap: Map<string, string>,
+    run: (...args: string[]) => Promise<string> = (...args) => this.runner.exec(...args),
+  ): Promise<Device[]> {
+    const serialOf = new Map([...bootedMap].map(([serial, avdName]) => [avdName, serial]))
     const devices: Device[] = []
     for (const avdName of avdNames) {
       const avdId = `avd:${avdName}`
-      const serial = this.serialMap.get(avdId)
+      const serial = serialOf.get(avdName)
       const isBooted = Boolean(serial)
 
       let osVersion: string | undefined
       if (isBooted && serial) {
-        osVersion = await this.getOsVersion(serial).catch(() => undefined)
+        osVersion = await run('-s', serial, 'shell', 'getprop', 'ro.build.version.release').then((o) => o.trim(), () => undefined)
         if (osVersion) osVersion = `Android ${osVersion}`
       }
 
@@ -87,10 +148,12 @@ export class AdbWrapper {
     return devices
   }
 
-  private async getBootedAvdMap(): Promise<Map<string, string>> {
+  private async getBootedAvdMap(
+    run: (...args: string[]) => Promise<string> = (...args) => this.runner.exec(...args),
+  ): Promise<Map<string, string>> {
     const result = new Map<string, string>()
     try {
-      const output = await this.runner.exec('devices')
+      const output = await run('devices')
       const serials = output
         .split('\n')
         .slice(1)
@@ -100,8 +163,7 @@ export class AdbWrapper {
 
       await Promise.all(
         serials.map(async (serial) => {
-          const avdName = await this.runner
-            .exec('-s', serial, 'emu', 'avd', 'name')
+          const avdName = await run('-s', serial, 'emu', 'avd', 'name')
             .then((o) => o.split('\n')[0].trim())
             .catch(() => null)
           if (avdName) result.set(serial, avdName)
@@ -109,11 +171,6 @@ export class AdbWrapper {
       )
     } catch { /* adb server not running */ }
     return result
-  }
-
-  private async getOsVersion(serial: string): Promise<string> {
-    const output = await this.runner.exec('-s', serial, 'shell', 'getprop', 'ro.build.version.release')
-    return output.trim()
   }
 
   async getScreenSize(serial: string): Promise<{ width: number; height: number }> {
@@ -169,6 +226,17 @@ export class AdbWrapper {
     if (/^KO\b/m.test(out)) throw new PlatformError(`emu posture ${identifier} refused: ${out.trim()}`)
   }
 
+  /** The keyguard as the window manager has it (`parseKeyguard`). */
+  async keyguardState(serial: string): Promise<{ showing: boolean; secure: boolean } | null> {
+    const out = await this.runner.exec('-s', serial, 'shell', 'dumpsys', 'window', 'policy')
+    return parseKeyguard(out)
+  }
+
+  /** Ask the window manager to take the keyguard down. A secure one is not passed: it asks for the credential. */
+  async dismissKeyguard(serial: string): Promise<void> {
+    await this.runner.exec('-s', serial, 'shell', 'wm', 'dismiss-keyguard')
+  }
+
   // pm clear prints "Failed" with exit code 0 (e.g. unknown package), so the
   // output must be checked — a silent no-op would break flow-runner clearState.
   async clearAppData(serial: string, packageName: string): Promise<void> {
@@ -176,6 +244,23 @@ export class AdbWrapper {
     if (!out.includes('Success')) {
       throw new PlatformError(`pm clear failed for ${packageName}: ${out.trim() || 'unknown error'}`)
     }
+  }
+
+  /** `clearAppData` for an app that may not be installed: nothing installed is nothing to clear. `pm path` prints
+   *  `package:<path>` for an installed package, and exits 1 with no output for one that is not. **Only that is "not
+   *  installed"**: an offline device or a PackageManager not yet serving fails too, and reading those as nothing to
+   *  clear would report a reset that never happened. */
+  async clearAppDataIfInstalled(serial: string, packageName: string): Promise<void> {
+    let path: string
+    try {
+      path = await this.runner.exec('-s', serial, 'shell', 'pm', 'path', packageName)
+    } catch (e) {
+      const { code, stdout, stderr } = e as { code?: unknown; stdout?: unknown; stderr?: unknown }
+      if (code === 1 && !String(stdout ?? '').trim() && !String(stderr ?? '').trim()) return
+      throw e
+    }
+    if (!path.includes('package:')) return
+    await this.clearAppData(serial, packageName)
   }
 
   /**
@@ -276,7 +361,115 @@ export class AdbWrapper {
     }
   }
 
-  async launchApp(serial: string, packageName: string): Promise<void> {
+  /**
+   * Launch the app the way the launcher does, and return once its first frame is drawn (`am start -W`). Monkey
+   * returns before the app even has focus (measured 0.2–0.36 s against 0.5–0.9 s), so a step sent right after the
+   * reply could reach the launcher instead. Monkey stays as the fallback, and its error text is what a failure says.
+   */
+  async launchApp(serial: string, packageName: string, options?: LaunchOptions, defaultsOnly = false): Promise<LaunchOptions | undefined> {
+    // Resolved once and reused by whichever launch follows, so a default that falls back costs no second resolve.
+    let resolved: { component: string | undefined } | undefined
+    if (hasLaunchOptions(options)) {
+      if (!defaultsOnly) {
+        await this.launchFresh(serial, packageName, options!)
+        return options
+      }
+      // The relay's per-app defaults, none of them asked for by the caller: what this device cannot take is left out
+      // rather than failing a launch that works without it. A caller's own options fail in `launchFresh` instead.
+      resolved = { component: await this.launcherComponent(serial, packageName) }
+      const deliverable = deliverableDefaults(packageName, options!, resolved.component)
+      if (deliverable) {
+        await this.launchFresh(serial, packageName, deliverable, resolved.component)
+        return deliverable
+      }
+    }
+    const component = resolved ? resolved.component : await this.launcherComponent(serial, packageName)
+    if (component && await this.startAndWait(serial, component)) return undefined
+    await this.launchWithMonkey(serial, packageName)
+    return undefined
+  }
+
+  /**
+   * A launch carrying arguments (#1047). Three differences from the plain one, each so that the arguments are applied
+   * or the launch fails, never a launch without them:
+   * - `env` is refused: Android gives an app's process no environment from outside.
+   * - No monkey fallback: monkey cannot carry intent extras. A package with no single launcher activity fails here.
+   * - `-S` stops the app first in the same command, since a running app would only be brought forward and its intent
+   *   never re-read; and the two `Activity not started` warnings, which the plain launch counts as launched, fail.
+   */
+  private async launchFresh(serial: string, packageName: string, options: LaunchOptions, resolved?: string): Promise<void> {
+    if (Object.keys(options.env ?? {}).length > 0) {
+      throw new ValidationError('env is iOS-only: Android has no way to set an app\'s environment. Pass it in arguments instead, read from the intent extras')
+    }
+    const component = resolved ?? await this.launcherComponent(serial, packageName)
+    if (!component) {
+      throw new ValidationError(`Could not find a single launcher activity for ${packageName}, so the launch arguments cannot be delivered`)
+    }
+    let out: string
+    try {
+      out = await this.runner.exec(
+        '-s', serial, 'shell', 'timeout', String(AM_START_WAIT_SEC), 'am', 'start', '-S', '-W',
+        '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-f', '0x10200000', '-n', component,
+        ...androidLaunchExtras(options.arguments),
+        '2>&1',
+      )
+    } catch (e) {
+      out = (e as { stdout?: string }).stdout ?? ''
+      // Not `cause: e`: node's message and `cmd` carry the whole argv, argument values included, and the cause is
+      // what the agent logs. stderr says why without them.
+      if (!out.includes('Starting: Intent')) {
+        throw new PlatformError('adb did not finish the launch', { cause: new Error((e as { stderr?: string }).stderr?.trim() || 'no output') })
+      }
+    }
+    const lines = out.split('\n').map((l) => l.trim())
+    const failed = lines.find((l) => l.startsWith('Error') || l.startsWith('Exception') || l.startsWith('Warning: Activity not started'))
+    if (failed) throw new PlatformError(failed)
+  }
+
+  // The launcher activity as `pkg/class`, or undefined. Only that exact shape is taken: with two launcher activities
+  // the answer is the system chooser (`android/com.android.internal.app.ResolverActivity`), "No activity found" when
+  // there is none, and older images have no `cmd package`. A `$` (an inner class) is refused too, because `adb shell`
+  // hands the line to the device shell unquoted. Monkey handles every one of those.
+  private async launcherComponent(serial: string, packageName: string): Promise<string | undefined> {
+    try {
+      // Bounded like the launch below, so a busy package manager cannot spend MCP's 15 s launch deadline here.
+      const out = await this.runner.exec(
+        '-s', serial, 'shell', 'timeout', String(RESOLVE_WAIT_SEC), 'cmd', 'package', 'resolve-activity', '--brief',
+        '-c', 'android.intent.category.LAUNCHER', packageName,
+      )
+      const last = out.split('\n').map((l) => l.trim()).filter(Boolean).pop()
+      const escaped = packageName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      return last && new RegExp(`^${escaped}/[\\w.]+$`).test(last) ? last : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  // True once the launch went out. The flags are the launcher's own (NEW_TASK | RESET_TASK_IF_NEEDED, as monkey sets
+  // them), so a running app comes forward on the screen it was on rather than gaining a new activity on top. The exit
+  // status says little — `am start` exits 0 on some errors, and forwarding it depends on the image — so the output
+  // decides: only an `Error` line means nothing started. `Warning: … brought to the front` (already running) and
+  // `Status: timeout` (slow, but started) are launches. `-W` waits for the first frame, which can be never (an app
+  // that does not draw, a locked screen) while the dashboard's launch has no deadline of its own: the device-side
+  // `timeout` bounds it, and running out counts as launched, since the intent was delivered.
+  private async startAndWait(serial: string, component: string): Promise<boolean> {
+    let out: string
+    try {
+      out = await this.runner.exec(
+        '-s', serial, 'shell', 'timeout', String(AM_START_WAIT_SEC), 'am', 'start', '-W',
+        '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-f', '0x10200000', '-n', component,
+        // Measured on API 36: errors go to stdout and the exit status is 0. Folded in on the device for an image that
+        // writes them to stderr, which this runner does not return.
+        '2>&1',
+      )
+    } catch (e) {
+      out = (e as { stdout?: string }).stdout ?? ''
+      if (!out.includes('Starting: Intent')) return false
+    }
+    return !out.split('\n').some((l) => l.trim().startsWith('Error'))
+  }
+
+  private async launchWithMonkey(serial: string, packageName: string): Promise<void> {
     // monkey reserves 2% of its events for system keys, and on a device with no physical system
     // keys — an emulator whose AVD profile has hw.mainKeys=no, as Pixel profiles do — it aborts
     // with exit 251 before sending any event, the launch included ("SYS_KEYS has no physical keys
@@ -309,17 +502,84 @@ export class AdbWrapper {
     return this.runner.execBinary('-s', serial, 'exec-out', 'screencap', '-p')
   }
 
+  /**
+   * The screen's UI hierarchy as `uiautomator dump` XML.
+   *
+   * `uiautomator dump` waits for a second of quiet and fails after ten on a screen that never settles (measured: a
+   * running stopwatch, 2 of 2 after 11 s), so every selector step there failed. The tree dump jar reads the same
+   * classes with the wait bounded and not fatal (a running stopwatch: 2.0 s, 4 of 4; a still screen: 1.3 s against
+   * 2.05 s; same XML).
+   * `uiautomator dump` stays the fallback: for a device whose image lacks those classes (remembered), or when the jar
+   * cannot be pushed or produced no XML. A dump with no XML is an explicit `PlatformError`, never a silent empty tree.
+   */
+  async dumpUiHierarchy(serial: string, timeoutSec = 10): Promise<string> {
+    const previous = this.dumpQueue.get(serial) ?? Promise.resolve()
+    const mine = previous.catch(() => {}).then(() => this.dumpNow(serial, timeoutSec))
+    this.dumpQueue.set(serial, mine)
+    try {
+      return await mine
+    } finally {
+      if (this.dumpQueue.get(serial) === mine) this.dumpQueue.delete(serial)
+    }
+  }
+
+  private async dumpNow(serial: string, timeoutSec: number): Promise<string> {
+    if (!this.uidumpUnsupported.has(serial)) {
+      const jar = await this.pushUidump(serial)
+      if (jar) {
+        const output = await this.runner.exec(
+          '-s', serial, 'exec-out',
+          `CLASSPATH=${jar}:/system/framework/uiautomator.jar`,
+          // Its own work is bounded (the idle wait, then a second at most for a window), so a short cap: with
+          // `uiautomator dump` after it, the two must fit the relay's 15 s tree deadline.
+          'timeout', String(Math.min(timeoutSec, UIDUMP_TIMEOUT_SEC)), 'app_process', '/system/bin', 'dev.tapflow.uidump.TreeDump', '/dev/tty', String(UIDUMP_IDLE_MS),
+        ).catch((e: unknown) => (e as { stdout?: string }).stdout ?? '')
+        const xml = hierarchyXml(output)
+        if (xml) return xml
+        // `exec-out` does not carry the exit status, so the marker is what says the image is the problem.
+        if (output.includes('TAPFLOW_UIDUMP_UNSUPPORTED')) {
+          this.uidumpUnsupported.add(serial)
+          logger.warn(`tree dump unsupported on ${serial}, using uiautomator dump: ${output.trim().slice(0, 200)}`)
+        } else {
+          // The jar may be gone: a wiped emulator comes back on the same serial with an empty /data/local/tmp. Push
+          // again next time rather than fall back for the rest of the agent's life.
+          this.uidumpPushed.delete(serial)
+        }
+      }
+    }
+    return this.dumpWithUiautomator(serial, timeoutSec)
+  }
+
+  // The jar's path on the device, named by its content so a device never runs a stale one; undefined if it cannot be
+  // pushed (the dump then falls back). Once per serial for the agent's life.
+  private pushUidump(serial: string): Promise<string | undefined> {
+    let pushed = this.uidumpPushed.get(serial)
+    if (!pushed) {
+      pushed = (async () => {
+        try {
+          this.uidumpDevicePath ??= `/data/local/tmp/tapflow-uidump-${createHash('sha256').update(readFileSync(UIDUMP_JAR)).digest('hex').slice(0, 12)}.jar`
+          await this.runner.exec('-s', serial, 'push', UIDUMP_JAR, this.uidumpDevicePath)
+          return this.uidumpDevicePath
+        } catch (e) {
+          logger.warn(`could not push the tree dump to ${serial}, using uiautomator dump: ${(e as Error).message.slice(0, 200)}`)
+          return undefined
+        }
+      })()
+      this.uidumpPushed.set(serial, pushed)
+    }
+    return pushed
+  }
+
   // uiautomator waits for an idle window, so screens with continuous animation
   // can block forever — the device-side toybox `timeout` kills the dump and we
   // surface an explicit error instead of hanging (never a silent empty tree).
-  async dumpUiHierarchy(serial: string, timeoutSec = 10): Promise<string> {
+  private async dumpWithUiautomator(serial: string, timeoutSec: number): Promise<string> {
     const output = await this.runner.exec(
       '-s', serial, 'exec-out',
       'timeout', String(timeoutSec), 'uiautomator', 'dump', '/dev/tty',
     )
-    const start = output.indexOf('<?xml') >= 0 ? output.indexOf('<?xml') : output.indexOf('<hierarchy')
-    const end = output.lastIndexOf('</hierarchy>')
-    if (start < 0 || end < 0) {
+    const xml = hierarchyXml(output)
+    if (!xml) {
       const detail = output.trim().slice(0, 200)
       throw new PlatformError(
         `uiautomator dump produced no XML within ${timeoutSec}s` +
@@ -327,7 +587,7 @@ export class AdbWrapper {
         ' — screens with continuous animation block the dump; retry on a settled screen',
       )
     }
-    return output.slice(start, end + '</hierarchy>'.length)
+    return xml
   }
 
   // rotation is an Android user_rotation value (0=portrait, 3=canonical landscape home-left/punch-right).
@@ -350,6 +610,33 @@ export class AdbWrapper {
     if (lock) return { mode: 'lock', rotation: Number(lock[1]) as 0 | 1 | 2 | 3 }
     // An answer this cannot read is not "free": the caller would leave a landscape lock in place.
     throw new PlatformError(`Cannot read the rotation lock from: ${out || '(empty)'}`)
+  }
+
+  /** Let Android rotate with the device again (`wm user-rotation free`): what an AVD comes with. */
+  async freeRotation(serial: string): Promise<void> {
+    await this.runner.exec('-s', serial, 'shell', 'wm', 'user-rotation', 'free')
+  }
+
+  /**
+   * How far an emulator's body is turned clockwise, from the **console's** accelerometer — no gRPC, so it
+   * reads a device streaming over scrcpy too. Gravity is +9.81 on the axis pointing up (measured): upright
+   * reads y+, a quarter clockwise x−, upside down y−, a quarter anticlockwise x+. Null when the reading is
+   * not one of those — lying flat, or an answer this cannot parse.
+   */
+  async readBodyRotation(serial: string): Promise<0 | 90 | 180 | 270 | null> {
+    const out = await this.runner.exec('-s', serial, 'emu', 'sensor', 'get', 'acceleration')
+    const m = /acceleration\s*=\s*(-?[\d.e+-]+):(-?[\d.e+-]+):(-?[\d.e+-]+)/.exec(out)
+    if (!m) return null
+    const [x, y] = [Number(m[1]), Number(m[2])]
+    if (Math.max(Math.abs(x), Math.abs(y)) < 7) return null
+    if (Math.abs(y) >= Math.abs(x)) return y > 0 ? 0 : 180
+    return x < 0 ? 90 : 270
+  }
+
+  /** Turn an emulator's body a quarter clockwise (`emu rotate`) — relative, so the caller reads before and after. */
+  async rotateBodyClockwise(serial: string): Promise<void> {
+    const out = await this.runner.exec('-s', serial, 'emu', 'rotate')
+    if (/^KO\b/m.test(out)) throw new PlatformError(`emu rotate refused: ${out.trim()}`)
   }
 
   async sendInput(serial: string, ...args: string[]): Promise<void> {
@@ -460,4 +747,23 @@ export class AdbWrapper {
   async pkill(serial: string, pattern: string): Promise<void> {
     await this.runner.exec('-s', serial, 'shell', 'pkill', '-f', pattern)
   }
+}
+
+// The XML document in a dump's output, without the status lines around it; undefined when it is missing or cut off.
+function hierarchyXml(output: string): string | undefined {
+  const start = output.indexOf('<?xml') >= 0 ? output.indexOf('<?xml') : output.indexOf('<hierarchy')
+  const end = output.lastIndexOf('</hierarchy>')
+  return start < 0 || end < 0 ? undefined : output.slice(start, end + '</hierarchy>'.length)
+}
+
+// The part of the relay's defaults `launchFresh` can deliver, or undefined when none of it can. A relay that knows this
+// agent has no `launch-env` sends no env default, so env here means a relay that checked less.
+function deliverableDefaults(packageName: string, options: LaunchOptions, component: string | undefined): LaunchOptions | undefined {
+  if (Object.keys(options.env ?? {}).length > 0) console.warn(`[tapflow] ${packageName}: env defaults left out — Android cannot set an app's environment`)
+  if (Object.keys(options.arguments ?? {}).length === 0) return undefined
+  if (!component) {
+    console.warn(`[tapflow] ${packageName}: no single launcher activity, so its launch defaults were left out and the app launched without them`)
+    return undefined
+  }
+  return { arguments: options.arguments }
 }

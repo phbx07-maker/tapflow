@@ -50,6 +50,9 @@ export const INBOUND_DISPOSITION = {
   'session:terminated': { does: 'records the end, and rejects that session\'s waiters with the reason' },
   'device:ready': { settles: 'bootDevice' },
   'device:boot-error': { settles: 'bootDevice' },
+  'device:leased': { ignored: 'Answers `device:lease`, which this client never sends: an MCP agent picks its device, and a lease is the flow runner\'s.' },
+  'device:lease-refused': { ignored: 'Answers `device:lease`, which this client never sends.' },
+  'device:boot-waiting': { ignored: 'Sent only for a person\'s boot: an automated client is refused (`device:boot-error` with a `reason`) instead of held.' },
   'device:shutdown-done': { settles: 'shutdownDevice' },
   'device:shutdown-error': { settles: 'shutdownDevice' },
   'app:install-done': { settles: 'installApp' },
@@ -95,12 +98,13 @@ export const INBOUND_DISPOSITION = {
       + 'which is a viewer concern — this client has no surface to reflect it on.',
   },
   'device:postures': {
-    ignored: 'Which postures a foldable offers, and which it is in. No tool changes a device\'s '
-      + 'posture, so there is nothing here that would act on the list.',
+    does: 'kept per session for `run_flow`\'s `setPosture`, which picks the end of the list it names and waits '
+      + 'for a later one whose current posture is that id. No tool of its own changes a posture.',
   },
   'session:chrome': {
-    ignored: 'Bezel geometry and device model, for drawing a device frame around a video stream. This '
-      + 'client renders nothing; `list_devices` already carries the name and platform a model needs.',
+    does: 'kept per session for `run_flow`, which checks a flow\'s `pressButton` steps against the buttons the device '
+      + 'declares before replaying it, and reads which way the device is held for `setOrientation`. The bezel '
+      + 'geometry it also carries is for drawing a frame, which this client does not.',
   },
   'session:deviceInfo': {
     ignored: 'Nothing here displays a device; `list_devices` already carries its name and platform. The only '
@@ -111,4 +115,5 @@ export const INBOUND_DISPOSITION = {
   'watch:refused': { ignored: 'Answers `watch:start`, which this client never sends.' },
   'watch:holder-left': { ignored: 'Sent only to a watching socket; this client never watches.' },
   'watch:ended': { ignored: 'Sent only to a watching socket; this client never watches.' },
+  'watch:action': { ignored: 'Sent only to a watching socket; this client never watches.' },
 } satisfies Record<BrowserInbound['type'], Disposition>

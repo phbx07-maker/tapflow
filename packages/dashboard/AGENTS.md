@@ -13,11 +13,13 @@ status: living
 ## Design Reference
 
 Before any design or frontend work, read **[DESIGN.md](./DESIGN.md)** and follow the color tokens, typography, and elevation rules defined there.
+For a component that has a spec in [`design/components/`](./design/components/), read it as well — DESIGN.md's component list links each one and marks the rest `pending`.
+Changing a `cva` axis of a component with a spec means updating that spec in the same change; `scripts/__tests__/designSpecMatchesCva.test.mjs` fails until you do. A `pending` component has nothing to update.
 
 ## WHAT
 
 React SPA team dashboard: provides the simulator viewer, build comments, and team invite screens.
-The audience is the whole team (PO, PM, designers, backend, QA) — not just QA. See root [AGENTS.md](../../AGENTS.md) for the two testing modes (manual vs. AI Agent via MCP).
+The audience is the whole team (PO, PM, designers, backend, QA) — not just QA. See root [AGENTS.md](../../AGENTS.md) for the three ways to use tapflow (Manual QA, AI agents via MCP, Automation).
 **No standalone deployment** — bundled to `dist/` via `vite build`, then copied to the relay package's `public/` directory and served directly by the relay server.
 
 ### App Center Structure
@@ -26,15 +28,16 @@ The audience is the whole team (PO, PM, designers, backend, QA) — not just QA.
 
 - **App sidebar**: `GET /api/v1/apps` → selecting an app manages state via `?appId=N` URL parameter.
 - **Release Accordion**: `GET /api/v1/builds?app_id=N` → grouped by `version_name` (`groupByRelease()`). No dedicated `releases` table — UI grouping uses `version_name` metadata.
-- **Build card**: shows `build_number`, `platform`, `status_label`, uploader, `uploaded_at`. Inline status dropdown. **"Start QA" CTA** → `/app-center/build?id={build_id}`.
-- **Viewer is read-only**: `AppCenter` reads the role once (`useAuth`) and passes `canWrite` down. For a Viewer the build card draws no status dropdown or deletion button, and **Add App** / **Upload build** stay as plain buttons whose click raises a toast instead of opening a dialog. The relay enforces the same rule (`assertCanWrite`), so this only decides what is offered.
-- **Upload**: `UploadBuildDialog` — iOS `.app.zip` or `.tar.gz`/`.tgz` (EAS simulator build) / Android `.apk`. `version_name` / `build_number` are auto-extracted from plist, so no manual input fields.
+- **Build card**: shows `build_number`, the label (`version_label`), an **Edited** badge when the version or build number differs from `binary` (what the file says), `platform`, `status_label`, uploader, `uploaded_at`. Inline status dropdown, and a ⋯ menu with **Edit build** and scheduling or cancelling deletion. **"Start QA" CTA** → `/app-center/build?id={build_id}`.
+- **Edit build** (#1084) is one dialog in `AppCenter`, not one per row: a version edit moves the row into another release, which React draws as a new row, and a dialog inside the old one would vanish and drop focus. The save writes the cache and opens the target release before the dialog closes; the refetch waits for the dialog's focus hand-back (`onClosed`), or it can take the row away while the dialog still holds focus.
+- **Viewer is read-only**: `AppCenter` reads the role once (`useAuth`) and passes `canWrite` down. For a Viewer the build card draws no status dropdown or ⋯ menu, and **Add App** / **Upload build** stay as plain buttons whose click raises a toast instead of opening a dialog. The relay enforces the same rule (`assertCanWrite`), so this only decides what is offered.
+- **Upload**: `UploadBuildDialog` — iOS `.app.zip` or `.tar.gz`/`.tgz` (EAS simulator build) / Android `.apk`. `version_name` / `build_number` are read from the file; an optional **Label** and a folded **Override version** (Version, Build number) are sent when filled in. The dialog closes on submit and the answer is a toast, so each field carries the relay's 100-character bound.
 
 ## HOW
 
 - **Stack**: Vite + React 19 + React Router v7 + Shadcn/Tailwind + next-themes
 - **Structure**: `src/` — app entry, router, pages; `components/` — shared components; `hooks/` — custom hooks; `lib/` — utils, types, API client
-- **Routing**: `BrowserRouter`-based. `/login` and `/invite` are public. Everything else is protected by `DashboardLayout` via `useAuth` (redirects to `/login`).
+- **Routing**: `BrowserRouter`-based. Four routes are public — `/login`, `/setup`, `/invite`, `/reset-password` — because each is reached by somebody with no session yet. Every other declared route is protected by `DashboardLayout` via `useAuth` (redirects to `/login`); the `*` `NotFound` route sits outside it.
 - **Auth**: Session confirmed via `GET /api/v1/auth/me`. HttpOnly cookie (not readable from JS).
 - **Streaming**: set `binaryType = 'arraybuffer'` in `useRelay`, branch on `e.data instanceof ArrayBuffer` for binary frames.
 - **Message shapes live in [`@tapflowio/protocol`](../protocol/AGENTS.md)**, imported with `import type` so nothing lands in the bundle. `send()` takes `BrowserToRelay`, so a new outbound message has to be added to that union first. What the viewer *receives* is **`BrowserInbound`**, re-exported from `lib/types.ts` so view code keeps one import site.
@@ -56,15 +59,83 @@ the device looks goes in the screen component or its hook, never in a viewer**, 
 State that belongs to a control but changes the picture is an input, not something the screen owns:
 iOS `isLandscape`, Android `userWantsLandscape` and `rotatePending`. **That state is the controlling
 viewer's own and is not on the wire** — no message tells anyone else the device was turned. So a caller
-with no controls that passes the defaults shows the device upright after somebody else rotated it: on
-iOS and on Android's scrcpy backend the CSS turn is the only rotation, and on gRPC the turned frame is
-not held back while the rotation lands. Following another viewer's rotation needs orientation on the
-wire first. iOS press targets on the frame exist only when the caller passes `buttons`; without them the
+with no controls that passes the defaults shows the device upright after somebody else rotated it. That
+now holds only for a device that does not report its turn: an older agent, and Android's scrcpy backend,
+where the CSS turn is the only rotation. An Android emulator on gRPC reports `bodyRotation` (below).
+
+**iOS is the exception, and the wire already carries it** — the iPhone Duo first, and every iOS simulator
+from an agent that reports it. The agent reports how far to turn
+the whole device as `ChromeData.streamRotation`, and when that is present `iosTurn` uses it and ignores
+`isLandscape` — the tester's Rotate is carried out on the device and comes back as a new turn, so a
+watching page follows it too. The viewer then asks from the reported turn and does not turn the device
+back on unmount, because the orientation is the device's, shared with DeviceHub. `isLandscape` is left
+for an older iOS agent that sends no turn.
+
+**An Android emulator on gRPC is drawn the same way, by `AndroidChrome.bodyRotation`.** Its frames already
+arrive as the body is held, so body mode draws them unturned (`totalTurn` 0) in a shell of the frame's shape,
+and a portrait-locked app shows on its side. **Nothing is held back on a turn**: the next frame is the turned
+body (53 ms, measured) while the chrome follows 0.6–3.6 s later, so the shell takes the *frame's* shape and the
+picture never waits on the description. Holding it — the first version — put every turn behind "Changing
+posture…", and framing by a lagging description stretched a landscape frame into a portrait shell.
+
+**Input does not wait either: a pointer goes out as the frame's own point, marked `space: 'frame'`**, and the
+agent turns it by the frame it holds. The second version turned it here into the screen Android draws, by the
+description's correction, and so had to drop every touch until the description caught up — felt as input
+stalling after each turn. The cursor, the pinch hint and the recording's overlay are still drawn in the screen
+Android draws (`toShownNorm`, `turnPoint` by `streamRotation`); they move with the description, which is only
+a picture of where the pointer is. Every other sender of a touch — MCP's screenshot, the UI tree, older
+dashboards — sends no `space` and means that screen, and `bodyRotation` is the marker that the agent reads the
+field at all.
+
+**A press spins the device, as on iOS, and the frame ends the spin.** Each press owes a quarter, drawn as a CSS
+turn of the whole bezel inside an area that swaps its shape with it, and `input:rotate` is sent after `SPIN_MS`.
+The turned body's frame pays the quarter — recognised by its sides swapping, never by the description — and is the
+same picture the spin ended on, so the swap does not move. A frame that never comes is undone after
+`PENDING_TURN_MS`. Only this viewer's presses spin: a turn made elsewhere arrives as a frame with nothing owed and
+is drawn as it comes, because spinning it would turn a picture that has already turned. No touch is taken while
+the device is drawn mid-spin.
+
+Two orders are DeviceHub's and easy to lose. **The frame turns first and the turn is sent when it has
+finished** (`SPIN_MS`): sent at the press, a quick device turned its screen while the frame was still on
+its way. And **a turn that arrives with another frame is a fold, not a turn** — the unfolded panel is drawn
+a quarter round from the cover — so `IOSDeviceScreen` jumps to it rather than spinning a dark panel round.
+
+**A fold is not animated beyond a fade, by decision.** While one this viewer asked for is in flight
+(`usePostureControl().folding`, read from the posture list's order the way the toolbar reads it), the screen
+shows the waiting overlay with "Folding..." / "Unfolding..."; the new panel's frame fades in (`usePanelFade`).
+A 2D stand-in — a picture cut at the hinge and turned in 3D, and before it a squeeze — was built and dropped:
+no thickness, a box folding rather than the frame, an abrupt swap to the real frame, and it spilled over the
+UI around it. A convincing fold needs the device's 3D model.
+
+iOS press targets on the frame exist only when the caller passes `buttons`; without them the
 buttons are drawn at rest and nothing on the frame can be pressed.
 
 `src/__tests__/DeviceScreen.test.tsx` holds the seam directly. Before it, four ways of cutting it (an
 overlay dropped on either platform, Android's pointer handlers dropped, a rotation in flight ignored)
 survived every viewer test.
+
+### A session URL is read once, and decided from a listing (#1087)
+
+The QA page puts `session` and `device` in its URL when a device starts (`replace`) and takes them out on every way
+out. **The URL is read once, when the page mounts** (`useState` initializer): reading it on every render would send the
+URL the page itself just wrote back through the decision and re-decide the session the tester is in.
+
+**A URL entry is never a join on sight.** A session id is a device slot, so a join succeeds for a device that is off
+and the viewer then boots it. The page waits for a device listing and decides with `classifyResume`
+(`lib/resumeEntry.ts`, a pure function with its own tests): join only a session the relay says is waiting for this
+person (`resumable`); wait while another tab of theirs holds it (`heldBySelf`, and then only after it has been free
+for 10 s, so the tab that dropped wins), while an AI client borrows it, or while its Mac is not listed; otherwise go
+to the list, with a dialog for a device that is no longer theirs. The order of those checks is the decision, and the
+comment beside it says why.
+
+**The decision runs in the listing's message handler, not in an effect over `sessions`** — it sets state, and
+`set-state-in-effect` is on. `useAgentSession` takes an `onListed` callback for that.
+
+A wait is a `role="status"` banner above the list, never a dialog: it resolves on its own, and a dialog closing itself
+would move focus. A decision is a dialog over the list. Both dialogs are opened by state, so each returns focus itself.
+
+A resumed device is a `DeviceViewer` mounted with `resume` and keyed by session, and its boot never carries a full
+reset — that is for a fresh start.
 
 ### The AI session page watches and never drives
 
@@ -74,12 +145,15 @@ links lead to it: the one an MCP client hands to the person who asked it to test
 belongs to that person), and the **Watch the device** button on a running flow run in Flow Runs
 (`/automation/runs/:id`), which anyone on the team may open — a CI run is a test the team handed to automation.
 That button appears only while the relay reports the session the runner holds **now** (`watchSessionId`); a
-stored session id would open whoever took the device next. Up to four people can watch one session, and a
+stored session id would open whoever took the device next. A run on several devices lists them instead, each with
+its own **Watch** link from `watchSessionIds`, under the same rule. Up to four people can watch one session, and a
 fifth is refused with the reason (`watchRefusalText`).
 **That page must never send `session:start`, `device:boot` or `device:shutdown`, and must not use
 `useAgentSession`** — it shuts the device down on unmount, and a watch page closing would end what the agent
 is in the middle of. The relay refuses those from a watching socket too; this is the half that does not depend
 on it. A watch that ended or was refused stays so across a reconnect (`AISession.test.tsx`).
+
+**What the holder does is told to its watchers (A2), and only them**: `watch:action`, built by the relay from the input and app commands it passed on, plus the holder's own `session:activity` step names. The page keeps the last 100 (`useWatchSession`), shows them as steps that open onto their actions (`AgentActivity`, Trace's look rebuilt as a disclosure — Trace is Base UI), keeps the last picture and the log after the watch ends, and draws the agent's pointer — a cursor that stays at the last tap and glides to the next, with a fading trail — through the screens' `overlay` (`TapMarks`, placed per platform: iOS through `iosScreenLayout`, Android in the screen's own space). The run video's replay passes no `marks`, so it draws none. Typing arrives as a count and an opened URL without the URL — never add a field that carries either.
 
 ### The React Compiler is on
 
@@ -116,7 +190,7 @@ what the build itself loads, and `vitest.config.ts` keeps exactly the coverage i
 linted, not type-checked.
 
 **Stop adding `useCallback` and `useMemo` for identity.** The compiler does that. What is here, in
-product code (`src`/`components`/`hooks`/`lib` minus `__tests__`): 62 `useCallback`, 3 `useMemo`, and
+product code (`src`/`components`/`hooks`/`lib` minus `__tests__`): 66 `useCallback` (2026-10-27), 3 `useMemo`, and
 **zero** `memo()` components — so most of that is stabilising effect dependencies by hand. Existing ones are not worth a sweep; new ones need a reason that is not
 "so the child does not re-render".
 
@@ -253,7 +327,7 @@ Two limits, both written beside the rule:
 
 ### Every browser-inbound message has a declared disposition
 
-`lib/inboundDisposition.ts` says, for each of the 29 messages a browser socket can receive, either which
+`lib/inboundDisposition.ts` says, for each message a browser socket can receive, either which
 files handle it or why it is deliberately ignored. It is written with
 `satisfies Record<BrowserInbound['type'], Disposition>`, so **a message added to the wire breaks that file**
 until someone picks a category.
@@ -292,7 +366,13 @@ and the disposition table above cannot show the difference. Three rules, each ho
   absent one is not, because both the replay and an agent predating the echo arrive that way — and while
   the correlator is optional those two are indistinguishable. So what this newly catches is a straggler
   from an earlier boot cycle releasing the current rebind, and *not* the replayed ready firing a duplicate
-  install, which stays as it was.
+  install, which stays as it was. Since #1087 the duplicate is harmless once this mount's own install has
+  landed: from then on every install carries `keepIfInstalled` (`keepInstalledRef`), and the relay answers it
+  without touching the device. **The flag turns on at the first done, not the first send** — a device someone
+  left running answers the first join with the replay and then the real ready, and the second install must
+  not be folded into the first while the device is still booting. `DeviceViewer.keepInstalled.test.tsx` sends
+  the real reconnect order (joined, replayed ready, booting, correlated ready); one ready per join passes a
+  design that fails in the browser.
 
 And a fourth rule, about the set rather than the gate — **`bootIdsRef` is cleared on `session:joined` and
 nowhere else.** Not on `device:booting`, even though that branch is where every other per-cycle record is
@@ -366,7 +446,7 @@ device**, not by how the feature is built:
 | Group | What belongs in it | Today |
 |---|---|---|
 | **Navigation** | Move around the app or the OS. Press it and it is over. | launch, home, back, recent apps, deeplink |
-| **Device** | Leave the device in a condition that stays until somebody changes it back. | software keyboard, volume, sleep, rotate, restart |
+| **Device** | Leave the device in a condition that stays until somebody changes it back. | software keyboard, volume, sleep, rotate, fold, restart |
 | **Capture** | Take the current state out of the session. | screenshot, recording |
 | **Environment** | Change what the device is sitting in. | network on/off |
 
@@ -414,8 +494,7 @@ turning up wherever the array happened to put it.
 
 ### When a group gets too long
 
-Nothing is collapsed today: iOS shows eight buttons and Android twelve, which a vertical toolbar
-still carries. The point to reconsider is when a single group needs more than about four — that is
+Nothing is collapsed today; a vertical toolbar still carries every button. The point to reconsider is when a single group needs more than about four — that is
 when its low-frequency members should move behind a popover and the frequent ones stay on the
 surface, rather than the toolbar growing until it runs off the screen.
 
@@ -424,9 +503,11 @@ back, recent apps, deeplink. So the threshold is crossed rather than approaching
 Navigation that crossed it — not Environment, which is the group whose *future* members (location,
 battery, appearance, locale, time zone, permissions) make it the one to watch next.
 
-**And Device followed it**: the restart (#628) takes Android's Device group to four and iOS's to
-three. Both are at the threshold rather than over it, so nothing moves yet — but the next button
-either platform adds to Device is the one that should arrive with a popover rather than a slot.
+**And Device followed it**: the restart (#628) took Android's Device group to four and iOS's to
+three, and the fold toggle (foldables only: Android's, and the iPhone Duo) takes Android's to five —
+over the threshold on that device — and a Duo's to four. Other iPhones stay at three, so the threshold
+is a per-platform question, and Android's Device group is the one that should get a popover before
+anything else is added to it.
 
 ## HOW NOT
 
@@ -586,7 +667,9 @@ lives in a portal under `body` and still goes with its owner.
 
 **A dialog opened by state rather than by a trigger returns focus itself.** Radix returns focus to an
 `AlertDialogTrigger`; without one it drops it on `body`. `BuildRow`'s deletion dialog is opened from
-its trash button's `onClick`, so it passes `onCloseAutoFocus` to put focus back on that button.
+an item of the row's ⋯ menu, so it passes `onCloseAutoFocus` to put focus back on the ⋯. Edit build is the case
+where the trigger moves: a version edit redraws the row under another release, so its dialog looks the ⋯ up by
+`[data-row-menu]` when it closes rather than holding a ref.
 
 ### A toast fired while a dialog is open is not heard
 

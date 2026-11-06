@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'fs'
 import { join } from 'path'
-import { parseTreeText } from '../xcuiTree'
+import { parseTreeText, splitInterfaceTurn } from '../xcuiTree'
 
 // Real XCUIApplication.debugDescription captured from the resident runner
 // (io.cloudgrey.the-app main screen). This is the format-regression fixture
@@ -20,6 +20,44 @@ describe('parseTreeText', () => {
       expect(e.frame.x).toBeGreaterThanOrEqual(-0.01)
       expect(e.frame.width).toBeLessThanOrEqual(1.01)
       expect(e.frame.height).toBeLessThanOrEqual(1.01)
+    }
+  })
+
+  // The 0–1 contract every consumer validates against (flow-runner and the MCP server refuse the whole tree
+  // otherwise): an element partly scrolled out is clipped to the screen, one wholly off it is dropped — as Android.
+  it('clips an element that runs off the screen and drops one wholly off it', () => {
+    const text = [
+      'Element subtree:',
+      ' →Application, 0x1, pid: 1, label: \'Demo\'',
+      '    Window (Main), 0x2, {{0.0, 0.0}, {400.0, 800.0}}',
+      '      Image, 0x3, {{-40.0, 100.0}, {80.0, 40.0}}, label: \'Carousel\'',
+      '      Button, 0x4, {{100.0, 760.0}, {200.0, 80.0}}, label: \'Donuts\'',
+      '      Button, 0x5, {{100.0, 900.0}, {200.0, 80.0}}, label: \'Social Feed\'',
+    ].join('\n')
+    const out = parseTreeText(text)
+    expect(out.map((e) => e.label)).toEqual(['Carousel', 'Donuts'])
+    expect(out[0]!.frame).toEqual({ x: 0, y: 0.125, width: 0.1, height: 0.05 })
+    expect(out[1]!.frame).toEqual({ x: 0.25, y: 0.95, width: 0.5, height: 0.05 })
+    for (const e of out) {
+      expect(e.frame.x + e.frame.width).toBeLessThanOrEqual(1)
+      expect(e.frame.y + e.frame.height).toBeLessThanOrEqual(1)
+    }
+  })
+
+  it('never rounds an edge past the screen', () => {
+    let seed = 1
+    const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 }
+    const rows = Array.from({ length: 500 }, (_, i) => {
+      const x = (rnd() - 0.2) * 400, y = (rnd() - 0.2) * 800
+      return `      Button, 0x${i + 10}, {{${x.toFixed(3)}, ${y.toFixed(3)}}, {${(rnd() * 300 + 1).toFixed(3)}, ${(rnd() * 300 + 1).toFixed(3)}}}, label: 'b${i}'`
+    })
+    const out = parseTreeText(['Element subtree:', '    Window (Main), 0x2, {{0.0, 0.0}, {393.0, 852.0}}', ...rows].join('\n'))
+    expect(out.length).toBeGreaterThan(100)
+    for (const e of out) {
+      expect(e.frame.x).toBeGreaterThanOrEqual(0)
+      expect(e.frame.y).toBeGreaterThanOrEqual(0)
+      expect(e.frame.x + e.frame.width).toBeLessThanOrEqual(1)
+      expect(e.frame.y + e.frame.height).toBeLessThanOrEqual(1)
     }
   })
 
@@ -65,7 +103,100 @@ describe('parseTreeText field-boundary edge cases', () => {
     expect(btn?.label).toBe("Don't tap")
   })
 
+  // Lines as the runner served them for the tree measurement sample apps (iOS 26.5, Xcode 26.6).
+  const sample = (...rows: string[]) => parseTreeText([
+    'Element subtree:',
+    " →Application, 0x1, pid: 1, label: 'Sample'",
+    '    Window (Main), 0x2, {{0.0, 0.0}, {402.0, 874.0}}',
+    ...rows,
+  ].join('\n'))
+
+  it('ends an identifier at a placeholder field', () => {
+    const els = sample(
+      "      TextField, 0x3, {{20.0, 120.0}, {362.0, 34.0}}, identifier: 'form.email', placeholderValue: 'Email'",
+      "      SecureTextField, 0x4, {{20.0, 170.0}, {362.0, 34.0}}, identifier: 'form.password', placeholderValue: 'Password'",
+    )
+    expect(els.map((e) => e.identifier)).toEqual(['form.email', 'form.password'])
+  })
+
+  it('ends a label at a placeholder field', () => {
+    const els = sample("      TextField, 0x3, {{20.0, 120.0}, {362.0, 34.0}}, identifier: 'q', label: 'Search', placeholderValue: 'Type here', value: abc")
+    expect(els[0]).toMatchObject({ identifier: 'q', label: 'Search' })
+  })
+
+  it('reads the label of a selected element', () => {
+    const els = sample(
+      "      Button, 0x3, {{25.0, 795.0}, {98.0, 54.0}}, identifier: 'tab.form', label: 'Form'",
+      "      Button, 0x4, {{279.0, 795.0}, {98.0, 54.0}}, identifier: 'tab.web', label: 'Web', Selected",
+    )
+    expect(els.map((e) => [e.identifier, e.label])).toEqual([['tab.form', 'Form'], ['tab.web', 'Web']])
+  })
+
+  it('reads an identifier followed only by state flags', () => {
+    const els = sample("      Button, 0x3, {{25.0, 795.0}, {98.0, 54.0}}, identifier: 'tab.web', Selected, Focused")
+    expect(els[0]?.identifier).toBe('tab.web')
+  })
+
+  it('still keeps an apostrophe inside a label that ends in a flag', () => {
+    const els = sample("      Button, 0x3, {{0.0, 0.0}, {50.0, 20.0}}, label: 'Don't tap', Selected")
+    expect(els[0]?.label).toBe("Don't tap")
+  })
+
+  it('reads a placeholder, and leaves the label empty when there is none', () => {
+    const els = sample("      TextField, 0x3, {{20.0, 120.0}, {362.0, 34.0}}, placeholderValue: 'Nickname'")
+    expect(els[0]).toMatchObject({ role: 'input', label: '', placeholder: 'Nickname' })
+    expect(els[0]?.identifier).toBeUndefined()
+  })
+
+  it('keeps a typed field\'s placeholder and ignores the value', () => {
+    // As the runner printed it for a field holding "abc" (iOS 26.5): the placeholder stays.
+    const els = sample("      TextField, 0x3, {{20.0, 122.0}, {362.0, 34.0}}, identifier: 'form.email', placeholderValue: 'Email', value: abc, Keyboard Focused")
+    expect(els[0]).toMatchObject({ identifier: 'form.email', label: '', placeholder: 'Email' })
+  })
+
+  it('reads every field of a line ending in a two-word flag', () => {
+    const els = sample(
+      "      TextField, 0x3, {{24.0, 269.0}, {226.0, 41.0}}, label: 'Web input', placeholderValue: 'Type here', value: Type here, Keyboard Focused, Focused",
+      "      TextField, 0x4, {{24.0, 320.0}, {226.0, 41.0}}, identifier: 'q', label: 'Search', Keyboard Focused",
+      "      TextField, 0x5, {{24.0, 370.0}, {226.0, 41.0}}, identifier: 'r', Keyboard Focused",
+    )
+    expect(els.map((e) => [e.identifier ?? null, e.label, e.placeholder ?? null])).toEqual([
+      [null, 'Web input', 'Type here'],
+      ['q', 'Search', null],
+      ['r', '', null],
+    ])
+  })
+
+  it('leaves no placeholder on an element without one', () => {
+    const els = sample("      Button, 0x3, {{0.0, 0.0}, {50.0, 20.0}}, identifier: 'ok', label: 'OK'")
+    expect(els[0] && 'placeholder' in els[0]).toBe(false)
+  })
+
   it('returns empty when there is no usable frame basis', () => {
     expect(parseTreeText('Element subtree:\n →Application, 0x1, pid: 1, label: \'App\'')).toEqual([])
+  })
+})
+
+describe('splitInterfaceTurn', () => {
+  // Measured on an iPhone simulator: UIInterfaceOrientation 3 (landscape right) needs the framebuffer turned 270.
+  it.each([[1, 0], [2, 180], [3, 270], [4, 90]] as const)('reads orientation %i as a %i° turn and keeps the tree', (o, turn) => {
+    const { body, interfaceTurn } = splitInterfaceTurn(`TAPFLOW_INTERFACE_ORIENTATION ${o}\n${FIXTURE}`)
+    expect(interfaceTurn).toBe(turn)
+    expect(parseTreeText(body)).toEqual(parseTreeText(FIXTURE))
+  })
+
+  it('reads 0, an unknown value or no line as no information', () => {
+    expect(splitInterfaceTurn(`TAPFLOW_INTERFACE_ORIENTATION 0\n${FIXTURE}`).interfaceTurn).toBeUndefined()
+    expect(splitInterfaceTurn(`TAPFLOW_INTERFACE_ORIENTATION 7\n${FIXTURE}`).interfaceTurn).toBeUndefined()
+    expect(splitInterfaceTurn(FIXTURE)).toEqual({ body: FIXTURE })
+  })
+
+  // parseTreeText's fallback for a body with no "Element subtree:" stops at the first line it cannot read, so a
+  // header left on would turn such a tree into an empty one with nothing saying so.
+  it('leaves a tree without "Element subtree:" parseable', () => {
+    const bare = FIXTURE.slice(FIXTURE.indexOf('Element subtree:') + 'Element subtree:'.length).replace(/^\n/, '')
+    const withHeader = splitInterfaceTurn(`TAPFLOW_INTERFACE_ORIENTATION 3\n${bare}`)
+    expect(parseTreeText(withHeader.body).length).toBe(parseTreeText(bare).length)
+    expect(parseTreeText(bare).length).toBeGreaterThan(0)
   })
 })

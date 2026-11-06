@@ -168,6 +168,163 @@ steps:
     expect(() => parseFlow('steps:\n  - tapOn:\n      label: OK\n      timeout: 0.0004\n', 'x.yaml')).toThrow(/at least 1ms/)
   })
 
+  describe('tags', () => {
+    it('reads a list of tags, trimmed', () => {
+      expect(parseFlow('tags: [smoke, " login "]\nsteps:\n  - launchApp\n', 'x.yaml').tags).toEqual(['smoke', 'login'])
+    })
+
+    it('leaves tags out when the flow has none', () => {
+      expect(parseFlow('steps:\n  - launchApp\n', 'x.yaml')).not.toHaveProperty('tags')
+    })
+
+    it.each([
+      ['a string', 'tags: smoke'],
+      ['an empty tag', 'tags: [smoke, ""]'],
+      ['a blank tag', 'tags: ["  "]'],
+      ['a number', 'tags: [1]'],
+      ['a comma', 'tags: ["smoke,login"]'],
+    ])('rejects %s', (_, line) => {
+      expect(() => parseFlow(`${line}\nsteps:\n  - launchApp\n`, 'x.yaml')).toThrow(/"tags" must be a list of non-empty strings without commas/)
+    })
+
+    it('agrees with the JSON schema on what a tag may be', () => {
+      const schema = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'schema', 'tapflow-flow.schema.json'), 'utf8'))
+      const item = schema.properties.tags.items
+      const pattern = new RegExp(item.pattern)
+      for (const ok of ['smoke', ' login ', 'a b']) expect(pattern.test(ok)).toBe(true)
+      for (const bad of ['', '  ', 'a,b']) expect(pattern.test(bad) && bad.length >= item.minLength).toBe(false)
+    })
+  })
+
+  // #1047. The rules themselves are tested in protocol; this is that the flow loader applies them, at load time.
+  describe('launchApp with options', () => {
+    it('carries arguments and env', () => {
+      const flow = parseFlow('steps:\n  - launchApp:\n      arguments:\n        FIRDebugEnabled: true\n        port: "8080"\n        AppleLanguages: [en]\n      env:\n        API_HOST: s.example.com\n', 'x.yaml')
+      expect(flow.steps[0]).toEqual({ type: 'launchApp', options: { arguments: { FIRDebugEnabled: true, port: '8080', AppleLanguages: ['en'] }, env: { API_HOST: 's.example.com' } } })
+    })
+
+    it('reads an empty mapping or a null value as the bare step', () => {
+      expect(parseFlow('steps:\n  - launchApp:\n', 'x.yaml').steps[0]).toEqual({ type: 'launchApp' })
+      expect(parseFlow('steps:\n  - launchApp: { arguments: {} }\n', 'x.yaml').steps[0]).toEqual({ type: 'launchApp' })
+    })
+
+    it.each([
+      ['a fraction', 'launchApp: { arguments: { r: 1.5 } }', /steps\[0\]: launchApp arguments\.r: .*quote 1\.5/],
+      ['a dashed key', 'launchApp: { arguments: { -FIRDebugEnabled: true } }', /without the leading "-"/],
+      ['a reserved env name', 'launchApp: { env: { DYLD_INSERT_LIBRARIES: x } }', /reserved/],
+      ['an unknown key', 'launchApp: { args: { a: 1 } }', /unknown launchApp keys: args/],
+      ['a string', 'launchApp: now', /takes \{ arguments, env \}/],
+    ])('refuses %s when the flow loads', (_, step, message) => {
+      expect(() => parseFlow(`steps:\n  - ${step}\n`, 'x.yaml')).toThrow(message)
+    })
+
+    it('agrees with the JSON schema on key forms', () => {
+      const schema = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'schema', 'tapflow-flow.schema.json'), 'utf8'))
+      const step = schema.definitions.step.oneOf.find((s: { properties?: Record<string, unknown> }) => s.properties?.launchApp)
+      const opts = step.properties.launchApp.oneOf[1].properties
+      const argKey = new RegExp(opts.arguments.propertyNames.pattern)
+      const envName = new RegExp(opts.env.propertyNames.pattern)
+      for (const key of ['FIRDebugEnabled', 'com.apple.CoreData.SQLDebug', 'a-b']) {
+        expect(argKey.test(key)).toBe(true)
+        expect(() => parseFlow(`steps:\n  - launchApp: { arguments: { ${key}: "1" } }\n`, 'x.yaml')).not.toThrow()
+      }
+      for (const key of ['-x', '_x', 'a b']) {
+        expect(argKey.test(key)).toBe(false)
+        expect(() => parseFlow(`steps:\n  - launchApp: { arguments: { "${key}": "1" } }\n`, 'x.yaml')).toThrow()
+      }
+      for (const name of ['API_HOST', '_X']) expect(envName.test(name)).toBe(true)
+      for (const name of ['1X', 'A-B']) expect(envName.test(name)).toBe(false)
+    })
+  })
+
+  describe('pressButton', () => {
+    it('takes any non-empty name: whether the device has it is decided against the device, not here', () => {
+      expect(parseFlow('steps:\n  - pressButton: home\n', 'x.yaml').steps[0]).toEqual({ type: 'pressButton', name: 'home' })
+      expect(parseFlow('steps:\n  - pressButton: action\n', 'x.yaml').steps[0]).toEqual({ type: 'pressButton', name: 'action' })
+    })
+
+    it.each([['a number', 'pressButton: 3'], ['an empty name', 'pressButton: ""'], ['a mapping', 'pressButton: { name: home }']])(
+      'refuses %s', (_, step) => {
+        expect(() => parseFlow(`steps:\n  - ${step}\n`, 'x.yaml')).toThrow(/steps\[0\]: "pressButton" must be a button name/)
+      },
+    )
+  })
+
+  describe('longPressOn', () => {
+    it('holds a bare selector for the default time, matched exactly as tapOn matches it', () => {
+      expect(parseFlow('steps:\n  - longPressOn: "Save"\n', 'x.yaml').steps[0])
+        .toEqual({ type: 'longPressOn', selector: { text: 'Save' }, durationMs: 1000 })
+      expect(parseFlow('steps:\n  - longPressOn: { id: save }\n', 'x.yaml').steps[0])
+        .toEqual({ type: 'longPressOn', selector: { id: 'save' }, durationMs: 1000 })
+    })
+
+    // `{ label, durationMs }` would have changed how "Save" matches (label only, never the identifier) just to change
+    // the time, and put a seconds field and a milliseconds field in one mapping.
+    it('takes a duration only around the selector, which keeps the bare string\'s matching', () => {
+      expect(parseFlow('steps:\n  - longPressOn: { on: "Save", durationMs: 1500 }\n', 'x.yaml').steps[0])
+        .toEqual({ type: 'longPressOn', selector: { text: 'Save' }, durationMs: 1500 })
+      expect(parseFlow('steps:\n  - longPressOn: { on: { label: Save, timeout: 3 } }\n', 'x.yaml').steps[0])
+        .toEqual({ type: 'longPressOn', selector: { label: 'Save', timeoutMs: 3000 }, durationMs: 1000 })
+    })
+
+    it.each([
+      ['a duration on the selector itself', 'longPressOn: { label: Save, durationMs: 1500 }', /put the selector under "on"/],
+      ['a negative duration', 'longPressOn: { on: Save, durationMs: -1 }', /"durationMs" must be a positive number no greater than 60000ms/],
+      ['a hold past a minute', 'longPressOn: { on: Save, durationMs: 61000 }', /no greater than 60000ms/],
+      ['an unknown key beside "on"', 'longPressOn: { on: Save, hold: 2 }', /unknown longPressOn keys: hold/],
+      ['an empty selector', 'longPressOn: ""', /selector must not be empty/],
+    ])('refuses %s', (_, step, message) => {
+      expect(() => parseFlow(`steps:\n  - ${step}\n`, 'x.yaml')).toThrow(message)
+    })
+  })
+
+  describe('pinch', () => {
+    it('pinches around an element or a point, by a scale', () => {
+      expect(parseFlow('steps:\n  - pinch: { on: Map, scale: 2 }\n', 'x.yaml').steps[0])
+        .toEqual({ type: 'pinch', on: { text: 'Map' }, scale: 2, durationMs: 500 })
+      expect(parseFlow('steps:\n  - pinch: { on: [0.5, 0.4], scale: 0.5, durationMs: 800 }\n', 'x.yaml').steps[0])
+        .toEqual({ type: 'pinch', on: [0.5, 0.4], scale: 0.5, durationMs: 800 })
+    })
+
+    it.each([
+      ['no scale', 'pinch: { on: Map }', /"scale" must be a number from 0.1 to 10, other than 1/],
+      ['a scale of 1', 'pinch: { on: Map, scale: 1 }', /other than 1/],
+      ['a zero scale', 'pinch: { on: Map, scale: 0 }', /from 0.1 to 10/],
+      ['a scale past 10', 'pinch: { on: Map, scale: 11 }', /from 0.1 to 10/],
+      ['no target', 'pinch: { scale: 2 }', /"on" must be a selector or \[x, y\]/],
+      ['a point off the screen', 'pinch: { on: [1.2, 0.5], scale: 2 }', /"on" must be \[x, y\] with normalized 0-1 coordinates/],
+      ['an unknown key', 'pinch: { on: Map, scale: 2, angle: 30 }', /unknown pinch keys: angle/],
+      ['a bare string', 'pinch: Map', /"pinch" must be \{ on, scale, durationMs\? \}/],
+    ])('refuses %s', (_, step, message) => {
+      expect(() => parseFlow(`steps:\n  - ${step}\n`, 'x.yaml')).toThrow(message)
+    })
+  })
+
+  describe('setOrientation and setPosture', () => {
+    it('takes a target, never a toggle', () => {
+      expect(parseFlow('steps:\n  - setOrientation: landscape\n', 'x.yaml').steps[0]).toEqual({ type: 'setOrientation', orientation: 'landscape' })
+      expect(parseFlow('steps:\n  - setPosture: folded\n', 'x.yaml').steps[0]).toEqual({ type: 'setPosture', posture: 'folded' })
+    })
+
+    it.each([
+      ['a toggle', 'setOrientation: rotate', /"setOrientation" must be portrait or landscape/],
+      ['a platform posture id', 'setPosture: HALF_OPENED', /"setPosture" must be folded or unfolded/],
+      ['a mapping', 'setOrientation: { to: landscape }', /must be portrait or landscape/],
+    ])('refuses %s', (_, step, message) => {
+      expect(() => parseFlow(`steps:\n  - ${step}\n`, 'x.yaml')).toThrow(message)
+    })
+  })
+
+  it('agrees with the JSON schema on the input steps\' limits', () => {
+    const schema = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'schema', 'tapflow-flow.schema.json'), 'utf8'))
+    const steps = schema.definitions.step.oneOf.find((s: { properties?: Record<string, unknown> }) => s.properties?.pinch).properties
+    expect(steps.pressButton.minLength).toBe(1)
+    const hold = steps.longPressOn.oneOf[1].properties.durationMs
+    expect([hold.exclusiveMinimum, hold.maximum, hold.default]).toEqual([0, 60000, 1000])
+    const pinch = steps.pinch.properties
+    expect([pinch.scale.minimum, pinch.scale.maximum, pinch.durationMs.maximum, pinch.durationMs.default]).toEqual([0.1, 10, 60000, 500])
+  })
+
   it('keeps the JSON schema timeout floor consistent with the parser', () => {
     // The parser rejects timeouts that round to 0ms, i.e. anything below
     // 0.0005s — so the shipped JSON schema must reject them too, or

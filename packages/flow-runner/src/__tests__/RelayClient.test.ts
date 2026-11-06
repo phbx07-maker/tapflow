@@ -3,8 +3,11 @@ import { WebSocketServer, WebSocket } from 'ws'
 import {
   InputRefusedError,
   InputUnconfirmedError,
+  LeaseRefusedError,
+  leasedSessionOf,
   RelayClient,
   RelayClosedError,
+  AdmissionRefusedError,
   RelayHttpError,
   SessionEndedError,
   SessionJoinError,
@@ -12,7 +15,7 @@ import {
   SessionUnavailableError,
 } from '../RelayClient.js'
 import { RelayDriver } from '../RelayDriver.js'
-import { TransientQueryError, isEnvironmentStepFailure } from '../errors.js'
+import { DeviceLacksError, TransientQueryError, isEnvironmentStepFailure } from '../errors.js'
 
 // Minimal Response stub for the ui-tree GET.
 function jsonResponse(status: number, body: unknown): Response {
@@ -133,7 +136,7 @@ describe('RelayClient — the input senders mint a correlator and await the ack'
   // pass their own reply instead.
   async function capture(ack: (msg: Record<string, unknown>) => Record<string, unknown> | null = (m) => ({
     type: 'input:done', sessionId: m['sessionId'], requestId: m['requestId'],
-  })) {
+  }), withListener = false) {
     const received: Record<string, unknown>[] = []
     wss = new WebSocketServer({ port: 0 })
     wss.on('connection', (ws) => {
@@ -145,7 +148,7 @@ describe('RelayClient — the input senders mint a correlator and await the ack'
         }
         // The five acked requests, per protocol/AGENTS.md — the four terminal frames and `input:type`.
         // Opening and move frames are silent by contract.
-        if (msg['type'] === 'input:touch:end' || msg['type'] === 'input:key') {
+        if (msg['type'] === 'input:touch:end' || msg['type'] === 'input:key' || msg['type'] === 'input:button' || msg['type'] === 'input:pinch:end') {
           const reply = ack(msg)
           if (reply) ws.send(JSON.stringify(reply))
         }
@@ -154,6 +157,7 @@ describe('RelayClient — the input senders mint a correlator and await the ack'
     const port = (wss.address() as { port: number }).port
     const client = new RelayClient(`ws://localhost:${port}`, '')
     await client.connect()
+    if (withListener) client.setStreamListener({ frame: () => {}, event: () => {} })
     await client.joinSession('s1')
     return { client, received }
   }
@@ -163,6 +167,20 @@ describe('RelayClient — the input senders mint a correlator and await the ack'
   it('says it is the flow runner when it joins', async () => {
     const { received } = await capture()
     expect(received.find((m) => m['type'] === 'session:start')).toMatchObject({ sessionId: 's1', clientKind: 'flow-runner' })
+  })
+
+  // X1: with nothing reading the stream the relay need not send it; a run that records video sets its listener first.
+  it('asks for no stream unless a stream listener is set before joining', async () => {
+    const without = await capture()
+    expect(without.received.find((m) => m['type'] === 'session:start')).toMatchObject({ stream: false })
+    expect(() => without.client.setStreamListener({ frame: () => {}, event: () => {} })).toThrow(/before joinSession/)
+    expect(() => without.client.setStreamListener(null)).not.toThrow()
+    without.client.disconnect()
+    const first = wss!
+    for (const c of first.clients) c.terminate()
+    await new Promise<void>((r) => first.close(() => r()))
+    const withListener = await capture(undefined, true)
+    expect(withListener.received.find((m) => m['type'] === 'session:start')).not.toHaveProperty('stream')
   })
 
   // The relay gives a link only when it knows an address teammates can open; otherwise the address this
@@ -242,6 +260,139 @@ describe('RelayClient — the input senders mint a correlator and await the ack'
     await client.pressKey('s1', 'Enter')
 
     usable(received.find((m) => m['type'] === 'input:key'), 'input:key')
+  })
+
+  it('pressButton sends the name with a usable id', async () => {
+    const { client, received } = await capture()
+    await client.pressButton('s1', 'volume_up')
+    const sent = received.find((m) => m['type'] === 'input:button')
+    usable(sent, 'input:button')
+    expect(sent!['payload']).toEqual({ name: 'volume_up' })
+  })
+
+  // A long press is the app's timer seeing a pointer stay down, so there is nothing to move.
+  it('longPress holds one point for the duration, with no moves, and acks on the end', async () => {
+    const { client, received } = await capture()
+    const at: Record<string, number> = {}
+    const started = Date.now()
+    await client.longPress('s1', 0.3, 0.7, 120)
+    at['done'] = Date.now() - started
+    const start = received.find((m) => m['type'] === 'input:touch:start')
+    const end = received.find((m) => m['type'] === 'input:touch:end')
+    expect(start).toMatchObject({ payload: { x: 0.3, y: 0.7 } })
+    expect(start).not.toHaveProperty('requestId')
+    usable(end, 'input:touch:end')
+    expect(end).toMatchObject({ payload: { x: 0.3, y: 0.7 } })
+    expect(received.some((m) => m['type'] === 'input:touch:move')).toBe(false)
+    expect(at['done']).toBeGreaterThanOrEqual(115)
+  })
+
+  // Android's adb path replays the hold after the end arrives, so the ack comes that much later than a tap's.
+  it('longPress waits for its ack a hold longer than a tap does', async () => {
+    const { client } = await capture()
+    const timeouts: number[] = []
+    const real = globalThis.setTimeout
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+      timeouts.push(ms ?? 0)
+      return real(fn, ms)
+    }) as typeof setTimeout)
+    try {
+      await client.tap('s1', 0.5, 0.5)
+      await client.longPress('s1', 0.5, 0.5, 40)
+    } finally {
+      spy.mockRestore()
+    }
+    const tapWait = Math.max(...timeouts.slice(0, timeouts.indexOf(40)))
+    expect(timeouts).toContain(tapWait + 40)
+  })
+
+  // A swipe that stays put is replayed as a long press there too, as long as the swipe lasted.
+  it('swipe waits for its ack its own duration longer than a tap does', async () => {
+    const { client } = await capture()
+    const timeouts: number[] = []
+    const real = globalThis.setTimeout
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+      timeouts.push(ms ?? 0)
+      return real(fn, ms)
+    }) as typeof setTimeout)
+    try {
+      await client.swipe('s1', [0.5, 0.5], [0.5, 0.5], 80)
+    } finally {
+      spy.mockRestore()
+    }
+    expect(timeouts).toContain(10_000 + 80)
+  })
+
+  // Both agents inject a move the moment it arrives, so a pinch sent at once is a jump. `pinch:end` carries no
+  // position, so the last move has to be the end.
+  it('pinch paces its moves over the duration, ends on the end position, and acks on pinch:end', async () => {
+    const { client, received } = await capture()
+    const stamps: number[] = []
+    const started = Date.now()
+    const done = client.pinch('s1', [[0.4, 0.5], [0.6, 0.5]], [[0.2, 0.5], [0.8, 0.5]], 160)
+    const watch = setInterval(() => { stamps.push(received.filter((m) => m['type'] === 'input:pinch:move').length) }, 10)
+    await done
+    clearInterval(watch)
+    expect(Date.now() - started).toBeGreaterThanOrEqual(150)
+    const start = received.find((m) => m['type'] === 'input:pinch:start')
+    expect(start).toEqual({ type: 'input:pinch:start', sessionId: 's1', payload: { f0: { x: 0.4, y: 0.5 }, f1: { x: 0.6, y: 0.5 } } })
+    const moves = received.filter((m) => m['type'] === 'input:pinch:move')
+    expect(moves).toHaveLength(8)
+    for (const m of moves) expect(m).not.toHaveProperty('requestId')
+    const last = moves.at(-1)!['payload'] as { f0: { x: number }; f1: { x: number } }
+    expect(last.f0.x).toBeCloseTo(0.2, 9)
+    expect(last.f1.x).toBeCloseTo(0.8, 9)
+    usable(received.find((m) => m['type'] === 'input:pinch:end'), 'input:pinch:end')
+    // Spread out rather than sent together: some sample saw a move count strictly between none and all.
+    expect(stamps.some((n) => n > 0 && n < 8)).toBe(true)
+  })
+
+  // Nothing on the relay or the agent lifts a pointer its client left down, and a cancel lands inside a long press.
+  it.each([
+    ['longPress', (c: RelayClient) => c.longPress('s1', 0.3, 0.7, 2000), 'input:touch:end'],
+    ['pinch', (c: RelayClient) => c.pinch('s1', [[0.4, 0.5], [0.6, 0.5]], [[0.2, 0.5], [0.8, 0.5]], 2000), 'input:pinch:end'],
+    ['swipe', (c: RelayClient) => c.swipe('s1', [0.1, 0.1], [0.9, 0.9], 2000), 'input:touch:end'],
+  ] as const)('leaving mid-%s ends the gesture before the leave, and sends nothing after it', async (_, gesture, end) => {
+    const { client, received } = await capture()
+    const running = gesture(client).catch((e: unknown) => e)
+    await new Promise((r) => setTimeout(r, 300))
+    client.leaveSession('s1')
+    expect(await running).toBeInstanceOf(SessionLeftError)
+    await new Promise((r) => setTimeout(r, 100))
+    const types = received.map((m) => m['type'])
+    const ends = types.filter((t) => t === end)
+    expect(ends).toHaveLength(1)
+    expect(types.indexOf(end)).toBeLessThan(types.indexOf('session:leave'))
+    expect(types.slice(types.indexOf('session:leave') + 1)).toEqual([])
+    if (end === 'input:touch:end') {
+      expect(received.find((m) => m['type'] === end)).toHaveProperty('payload')
+      // A touch is cancelled first, so an agent that knows the cancel has nothing left for the end (#1115).
+      expect(types.filter((t) => t === 'input:touch:cancel')).toHaveLength(1)
+      expect(types.indexOf('input:touch:cancel')).toBe(types.indexOf(end) - 1)
+    } else expect(types).not.toContain('input:touch:cancel')
+  })
+
+  it('a gesture the leave ended does not touch one opened after a re-join', async () => {
+    const { client, received } = await capture()
+    const first = client.longPress('s1', 0.1, 0.1, 400).catch((e: unknown) => e)
+    await new Promise((r) => setTimeout(r, 100))
+    client.leaveSession('s1')
+    await client.joinSession('s1')
+    const second = client.longPress('s1', 0.9, 0.9, 600)
+    expect(await first).toBeInstanceOf(SessionLeftError)
+    await second
+    const ends = received.filter((m) => m['type'] === 'input:touch:end').map((m) => m['payload'])
+    // One end for the gesture the leave closed, one for the second gesture's own release, none sent by the first.
+    expect(ends).toEqual([{ x: 0.1, y: 0.1 }, { x: 0.9, y: 0.9 }])
+  })
+
+  it('a refused pinch names the reason', async () => {
+    const { client } = await capture((m) => ({
+      type: 'input:error', sessionId: m['sessionId'], requestId: m['requestId'], reason: 'unsupported', message: 'pinch is not available on this path',
+    }))
+    const err = await client.pinch('s1', [[0.4, 0.5], [0.6, 0.5]], [[0.2, 0.5], [0.8, 0.5]], 16).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(InputRefusedError)
+    expect((err as InputRefusedError).reason).toBe('unsupported')
   })
 
   it('a refused input fails the step, naming the reason (#512)', async () => {
@@ -411,7 +562,8 @@ describe('RelayClient.bootDevice — an optional correlator, with a fallback', (
   })
 
   /** A relay that answers `device:boot` however the test asks it to, and records what it received. */
-  async function relay(reply: (msg: Record<string, unknown>) => Record<string, unknown> | null) {
+  /** `listener` is set before the join, as a recording run does: a join without one asks for no stream. */
+  async function relay(reply: (msg: Record<string, unknown>) => Record<string, unknown> | null, listener?: Parameters<RelayClient['setStreamListener']>[0]) {
     const received: Record<string, unknown>[] = []
     wss = new WebSocketServer({ port: 0 })
     wss.on('connection', (ws) => {
@@ -430,6 +582,7 @@ describe('RelayClient.bootDevice — an optional correlator, with a fallback', (
     const port = (wss.address() as { port: number }).port
     const client = new RelayClient(`ws://localhost:${port}`, '')
     await client.connect()
+    if (listener) client.setStreamListener(listener)
     await client.joinSession('s1')
     return { client, received }
   }
@@ -460,11 +613,30 @@ describe('RelayClient.bootDevice — an optional correlator, with a fallback', (
     expect(boots).toEqual([{ deviceId: 'dev-1' }, { deviceId: 'dev-1', acceptH264: true }])
   })
 
+  it('sends a run reset only when asked, and returns what the ready said about it', async () => {
+    const report = { done: ['keychain'], failed: ['location'] }
+    const { client, received } = await relay((m) => ({
+      type: 'device:ready', sessionId: 's1', requestId: m['requestId'],
+      payload: { deviceId: 'dev-1', cold: false, ...((m['payload'] as Record<string, unknown>)['runReset'] ? { runReset: report } : {}) },
+    }))
+    expect(await client.bootDevice('s1', 'dev-1')).toEqual({ cold: false })
+    expect(await client.bootDevice('s1', 'dev-1', { runReset: { uninstall: ['a'], clear: [] } })).toEqual({ cold: false, runReset: report })
+    const boots = received.filter((m) => m['type'] === 'device:boot').map((m) => m['payload'])
+    expect(boots).toEqual([{ deviceId: 'dev-1' }, { deviceId: 'dev-1', runReset: { uninstall: ['a'], clear: [] } }])
+  })
+
+  // A malformed report reads as no report: the run warns that the reset is unconfirmed rather than trusting it.
+  it('reads a malformed reset report as absent', async () => {
+    const { client } = await relay((m) => ({
+      type: 'device:ready', sessionId: 's1', requestId: m['requestId'], payload: { deviceId: 'dev-1', runReset: { done: 'keychain', failed: [] } },
+    }))
+    expect(await client.bootDevice('s1', 'dev-1', { runReset: { uninstall: [], clear: [] } })).toEqual({})
+  })
+
   it('hands the held stream\'s frames, chrome and device info to a listener, and nothing once it is removed', async () => {
-    const { client } = await relay(() => null)
     const frames: Buffer[] = []
     const events: [string, unknown][] = []
-    client.setStreamListener({ frame: (d) => frames.push(d), event: (t, p) => events.push([t, p]) })
+    const { client } = await relay(() => null, { frame: (d) => frames.push(d), event: (t, p) => events.push([t, p]) })
     const socket = [...wss!.clients][0]!
     const send = async () => {
       socket.send(Buffer.from('TFFE-frame'), { binary: true })
@@ -482,12 +654,39 @@ describe('RelayClient.bootDevice — an optional correlator, with a fallback', (
   })
 
   it('keeps answering requests when the stream listener throws', async () => {
-    const { client } = await relay((m) => ({ type: 'device:ready', sessionId: 's1', requestId: m['requestId'], payload: { deviceId: 'dev-1' } }))
-    client.setStreamListener({ frame: () => { throw new Error('tap broke') }, event: () => { throw new Error('tap broke') } })
+    const { client } = await relay(
+      (m) => ({ type: 'device:ready', sessionId: 's1', requestId: m['requestId'], payload: { deviceId: 'dev-1' } }),
+      { frame: () => { throw new Error('tap broke') }, event: () => { throw new Error('tap broke') } },
+    )
     const socket = [...wss!.clients][0]!
     socket.send(Buffer.from('TFFE-frame'), { binary: true })
     socket.send(JSON.stringify({ type: 'session:chrome', sessionId: 's1', payload: {} }))
-    await expect(client.bootDevice('s1', 'dev-1')).resolves.toBeUndefined()
+    await expect(client.bootDevice('s1', 'dev-1')).resolves.toEqual({})
+  })
+
+  it('reports the boot gate\'s refusal as an AdmissionRefusedError carrying its reason', async () => {
+    const { client } = await relay((m) => ({
+      type: 'device:boot-error', sessionId: 's1', requestId: m['requestId'], reason: 'host-booting', message: 'busy',
+    }))
+    const failure = client.bootDevice('s1', 'dev-1')
+    await expect(failure).rejects.toBeInstanceOf(AdmissionRefusedError)
+    await expect(failure).rejects.toMatchObject({ reason: 'host-booting' })
+  })
+
+  it('reports a boot error with no reason as a plain failure', async () => {
+    const { client } = await relay((m) => ({ type: 'device:boot-error', sessionId: 's1', requestId: m['requestId'], message: 'boot failed' }))
+    const failure = client.bootDevice('s1', 'dev-1')
+    await expect(failure).rejects.toThrow('boot failed')
+    await expect(failure).rejects.not.toBeInstanceOf(AdmissionRefusedError)
+  })
+
+  // Only the relay's admission gate puts a reason on a boot error, and it refuses only a busy Mac. A run built
+  // before a newer relay added a reason must wait that one out too, not fail red on a Mac that is merely busy.
+  it('waits out a refusal whose reason it does not know, keeping the reason in the message', async () => {
+    const { client } = await relay((m) => ({ type: 'device:boot-error', sessionId: 's1', requestId: m['requestId'], reason: 'some-future-reason', message: 'busy' }))
+    const failure = client.bootDevice('s1', 'dev-1')
+    await expect(failure).rejects.toBeInstanceOf(AdmissionRefusedError)
+    await expect(failure).rejects.toMatchObject({ reason: 'unrecognised-refusal', message: expect.stringContaining('some-future-reason') })
   })
 
   it('is not satisfied by a ready carrying another boot\'s correlator', async () => {
@@ -503,7 +702,7 @@ describe('RelayClient.bootDevice — an optional correlator, with a fallback', (
     const { client } = await relay(() => ({
       type: 'device:ready', sessionId: 's1', payload: { deviceId: 'dev-1' },
     }))
-    await expect(client.bootDevice('s1', 'dev-1')).resolves.toBeUndefined()
+    await expect(client.bootDevice('s1', 'dev-1')).resolves.toEqual({})
   })
 
   it('is not satisfied by the relay\'s replay, which carries no sessionId', async () => {
@@ -1047,7 +1246,7 @@ describe('RelayClient — session lifecycle (#512, finding 4)', () => {
       message: 'session s1 rebounded to a new agent while this boot was in flight',
     }, 's1')
     const bootErr = await boot.catch((e: unknown) => e)
-    const stub = { queryUITree: async (): Promise<never> => { throw bootErr } } as unknown as RelayClient
+    const stub = { queryUITreeWithTurn: async (): Promise<never> => { throw bootErr } } as unknown as RelayClient
     const err = await new RelayDriver(stub, 's1').queryUITree().catch((e: unknown) => e)
     expect(err).toBe(bootErr) // the guard marks without replacing the object
     expect(isEnvironmentStepFailure(err)).toBe(true)
@@ -1069,7 +1268,7 @@ describe('RelayClient — session lifecycle (#512, finding 4)', () => {
     const recovery = client.bootDevice('s1', 'dev-1')
     await expect(raceSettled(recovery)).resolves.toBe('still-waiting')
     await reply('device:boot', { type: 'device:ready' }, 's1')
-    await expect(recovery).resolves.toBeUndefined()
+    await expect(recovery).resolves.toEqual({})
   })
 
   // `agent-away` is the relay's hold window, not an answer: the agent may come back on the same
@@ -1080,7 +1279,7 @@ describe('RelayClient — session lifecycle (#512, finding 4)', () => {
     push({ type: 'session:agent-away', sessionId: 's1' })
     await expect(raceSettled(boot)).resolves.toBe('still-waiting')
     await reply('device:boot', { type: 'device:ready' })
-    await expect(boot).resolves.toBeUndefined()
+    await expect(boot).resolves.toEqual({})
   })
 
   it("leaves another session's boot waiter alone on rebound", async () => {
@@ -1091,7 +1290,7 @@ describe('RelayClient — session lifecycle (#512, finding 4)', () => {
     // Neither settles on the rebound itself; the other session's boot answers normally.
     await expect(raceSettled(mine)).resolves.toBe('still-waiting')
     await reply('device:boot', { type: 'device:ready' }, 's2')
-    await expect(other).resolves.toBeUndefined()
+    await expect(other).resolves.toEqual({})
     // And this session's stranded boot is answered by the relay, with the cause attached.
     await reply('device:boot', {
       type: 'device:boot-error',
@@ -1540,5 +1739,407 @@ describe('RelayClient — a relay close carries its code and reason', () => {
     await new Promise((r) => setTimeout(r, 20))
     const err = await client.joinSession('s1').catch((e: unknown) => e) as Error
     expect(err.message).toBe('not connected to relay')
+  })
+})
+
+describe('RelayClient.lease', () => {
+  let wss: WebSocketServer | null = null
+  afterEach(async () => {
+    const s = wss
+    wss = null
+    if (!s) return
+    for (const c of s.clients) c.terminate()
+    await new Promise<void>((r) => s.close(() => r()))
+  })
+
+  /** A relay answering each lease with `answer`'s frames, **all sent in the same tick**, as the real relay sends the
+   *  lease, the join and an early boot refusal: they reach the client in one read. */
+  async function relay(answer: (lease: Record<string, unknown>) => Record<string, unknown>[], opts: { clientId?: string; features?: string[] } = {}) {
+    const received: Record<string, unknown>[] = []
+    const urls: string[] = []
+    wss = new WebSocketServer({ port: 0 })
+    wss.on('connection', (ws, req) => {
+      urls.push(req.url ?? '')
+      ws.on('message', (data) => {
+        const msg = JSON.parse(String(data)) as Record<string, unknown>
+        received.push(msg)
+        if (msg['type'] === 'agents:list') ws.send(JSON.stringify({ type: 'agents:listed', sessions: [], ...(opts.features ? { features: opts.features } : {}) }))
+        if (msg['type'] === 'device:lease') for (const f of answer(msg)) ws.send(JSON.stringify(f))
+      })
+    })
+    const port = (wss.address() as { port: number }).port
+    const client = new RelayClient(`ws://localhost:${port}`, '', opts.clientId ? { clientId: opts.clientId } : {})
+    await client.connect()
+    return { client, received, urls }
+  }
+
+  const leasedThen = (m: Record<string, unknown>, ...rest: Record<string, unknown>[]) => [
+    { type: 'device:leased', requestId: m['requestId'], sessionId: 's9', deviceId: 'dev-9', deviceName: 'iPhone 9', platform: 'ios', source: 'pool' },
+    ...rest,
+  ]
+
+  it('takes the join and the boot that arrive in the same read as the lease', async () => {
+    const { client, received } = await relay((m) => leasedThen(m,
+      { type: 'session:joined', sessionId: 's9', capabilities: [], watchUrl: 'http://relay/watch/s9' },
+      { type: 'device:ready', sessionId: 's9', requestId: m['requestId'], payload: { deviceId: 'dev-9', cold: false, runReset: { done: ['keychain'], failed: [] } } },
+    ))
+    const got = await client.lease({ platform: 'ios', buildId: 4, runReset: { uninstall: ['a'], clear: [] }, exclude: ['s1'] })
+    expect(got).toEqual({
+      sessionId: 's9', deviceId: 'dev-9', deviceName: 'iPhone 9', platform: 'ios', source: 'pool',
+      watchUrl: 'http://relay/watch/s9', boot: { cold: false, runReset: { done: ['keychain'], failed: [] } },
+    })
+    expect(received.find((m) => m['type'] === 'device:lease')!['payload']).toEqual({
+      platform: 'ios', buildId: 4, runReset: { uninstall: ['a'], clear: [] }, exclude: ['s1'], stream: false,
+    })
+  })
+
+  it('waits out a busy Mac and every device in use, as a refused boot is', async () => {
+    for (const reason of ['host-booting', 'host-at-capacity', 'agent-resources-exhausted', 'all-held'] as const) {
+      const { client } = await relay((m) => [{ type: 'device:lease-refused', requestId: m['requestId'], reason, message: 'no', retryable: true }])
+      const err = await client.lease({ platform: 'ios' }).catch((e: unknown) => e)
+      expect(err).toBeInstanceOf(AdmissionRefusedError)
+      expect((err as AdmissionRefusedError).reason).toBe(reason)
+      client.disconnect()
+      for (const c of wss!.clients) c.terminate()
+      await new Promise<void>((r) => wss!.close(() => r()))
+      wss = null
+    }
+  })
+
+  it('fails at once on a lease waiting cannot help', async () => {
+    const { client } = await relay((m) => [{ type: 'device:lease-refused', requestId: m['requestId'], reason: 'no-device', message: 'no android device', retryable: false }])
+    const err = await client.lease({ platform: 'android' }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(LeaseRefusedError)
+    expect((err as LeaseRefusedError).reason).toBe('no-device')
+  })
+
+  it('reports a boot the gate refused after the lease as a refusal to wait out, and leaves the session', async () => {
+    const { client, received } = await relay((m) => leasedThen(m,
+      { type: 'session:joined', sessionId: 's9', capabilities: [] },
+      { type: 'device:boot-error', sessionId: 's9', requestId: m['requestId'], reason: 'host-booting', message: 'busy' },
+    ))
+    const err = await client.lease({ platform: 'ios' }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(AdmissionRefusedError)
+    // The caller has no session id to leave with, so the lease leaves it: a retry must not find it still held.
+    await vi.waitFor(() => expect(received.filter((m) => m['type'] === 'session:leave')).toEqual([{ type: 'session:leave', sessionId: 's9' }]))
+  })
+
+  // A real boot failure carries no reason. The lease has left the session; the caller is told which it was, so a run
+  // sharing devices can keep it out of its later leases.
+  it('says which session a lease failed on after it was chosen, and nothing for one refused before', async () => {
+    const { client } = await relay((m) => leasedThen(m,
+      { type: 'session:joined', sessionId: 's9', capabilities: [] },
+      { type: 'device:boot-error', sessionId: 's9', requestId: m['requestId'], message: 'simulator failed to boot' },
+    ))
+    const err = await client.lease({ platform: 'ios' }).catch((e: unknown) => e)
+    expect((err as Error).message).toContain('simulator failed to boot')
+    expect(leasedSessionOf(err)).toBe('s9')
+    client.disconnect()
+    for (const c of wss!.clients) c.terminate()
+    await new Promise<void>((r) => wss!.close(() => r()))
+    wss = null
+
+    const refused = await relay((m) => [{ type: 'device:lease-refused', requestId: m['requestId'], reason: 'no-device', message: 'no', retryable: false }])
+    expect(leasedSessionOf(await refused.client.lease({ platform: 'ios' }).catch((e: unknown) => e))).toBeUndefined()
+  })
+
+  it('fails with the join\'s refusal, leaving the session and no boot waiter behind', async () => {
+    const { client, received } = await relay((m) => leasedThen(m, { type: 'error', sessionId: 's9', reason: 'agent-resources-exhausted', message: 'busy' }))
+    const err = await client.lease({ platform: 'ios' }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SessionJoinError)
+    expect((client as unknown as { waiters: unknown[] }).waiters).toEqual([])
+    await vi.waitFor(() => expect(received.some((m) => m['type'] === 'session:leave')).toBe(true))
+  })
+
+  it('leaves no session behind when the lease itself is refused', async () => {
+    const { client, received } = await relay((m) => [{ type: 'device:lease-refused', requestId: m['requestId'], reason: 'all-held', message: 'no', retryable: true }])
+    await client.lease({ platform: 'ios' }).catch(() => {})
+    await new Promise((r) => setTimeout(r, 50))
+    expect(received.some((m) => m['type'] === 'session:leave')).toBe(false)
+  })
+
+  // What a relay newer than this client may say: a reason it does not know is waited out when the relay says
+  // waiting helps, and fails the run when it says it does not.
+  it('reads a refusal it does not know by what the relay says about waiting', async () => {
+    const { client } = await relay((m) => [{ type: 'device:lease-refused', requestId: m['requestId'], reason: 'host-on-fire', message: 'no', retryable: true }])
+    const waits = await client.lease({ platform: 'ios' }).catch((e: unknown) => e)
+    expect(waits).toBeInstanceOf(AdmissionRefusedError)
+    expect((waits as AdmissionRefusedError).reason).toBe('unrecognised-refusal')
+  })
+
+  it('fails on a refusal it does not know that the relay says waiting cannot help', async () => {
+    const { client } = await relay((m) => [{ type: 'device:lease-refused', requestId: m['requestId'], reason: 'host-on-fire', message: 'no', retryable: false }])
+    const fails = await client.lease({ platform: 'ios' }).catch((e: unknown) => e)
+    expect(fails).toBeInstanceOf(LeaseRefusedError)
+    expect((fails as LeaseRefusedError).reason).toBe('unrecognised')
+  })
+
+  it('reads that the relay leases from its listing', async () => {
+    expect(await (await relay(() => [], { features: ['device-lease'] })).client.canLease()).toBe(true)
+  })
+
+  it('reads a listing with no features as a relay that does not lease', async () => {
+    expect(await (await relay(() => [])).client.canLease()).toBe(false)
+  })
+
+  it('identifies as the client id it is given, so sibling clients are one holder', async () => {
+    const { client, urls } = await relay(() => [], { clientId: 'run-7' })
+    expect(client.clientId).toBe('run-7')
+    expect(urls[0]).toContain('client=run-7')
+  })
+})
+
+// #1047. Two places can drop launch options without a word: an older relay's validator strips them, and an older
+// agent behind a newer relay ignores them. Both still answer done, so the client checks before and after.
+describe('RelayClient launch options', () => {
+  let wss: WebSocketServer | null = null
+
+  afterEach(async () => {
+    const s = wss
+    wss = null
+    if (!s) return
+    for (const c of s.clients) c.terminate()
+    await new Promise<void>((r) => s.close(() => r()))
+  })
+
+  async function relay(opts: { features?: string[]; applied?: boolean | unknown; refuse?: Record<string, unknown> }) {
+    const received: Record<string, unknown>[] = []
+    wss = new WebSocketServer({ port: 0 })
+    wss.on('connection', (ws) => {
+      ws.on('message', (data) => {
+        const msg = JSON.parse(String(data)) as Record<string, unknown>
+        received.push(msg)
+        if (msg['type'] === 'agents:list') ws.send(JSON.stringify({ type: 'agents:listed', sessions: [], ...(opts.features ? { features: opts.features } : {}) }))
+        if (msg['type'] === 'app:launch' && opts.refuse) {
+          ws.send(JSON.stringify({ type: 'app:launch-error', sessionId: msg['sessionId'], requestId: msg['requestId'], ...opts.refuse }))
+        } else if (msg['type'] === 'app:launch') {
+          const applied = opts.applied === true ? { applied: { arguments: Object.keys((msg['arguments'] as object) ?? {}), env: [] } }
+            : opts.applied ? { applied: opts.applied } : {}
+          ws.send(JSON.stringify({ type: 'app:launch-done', sessionId: msg['sessionId'], requestId: msg['requestId'], ...applied }))
+        }
+      })
+    })
+    const port = (wss.address() as { port: number }).port
+    const client = new RelayClient(`ws://localhost:${port}`, '')
+    await client.connect()
+    return { client, received }
+  }
+
+  it('sends the options to a relay that carries them, and accepts the applied keys', async () => {
+    const { client, received } = await relay({ features: ['launch-options'], applied: true })
+    expect(await client.launchApp('s1', 7, { arguments: { flag: true } })).toEqual({ arguments: ['flag'], env: [] })
+    expect(received.find((m) => m['type'] === 'app:launch')).toMatchObject({ buildId: 7, arguments: { flag: true } })
+  })
+
+  // The relay's per-app defaults reach a plain launch too, and their names are what the run record shows.
+  // The engine reads both lists after the app is up; a malformed reply would throw there and count as the app failing.
+  it.each([[{ arguments: ['a'] }], [{ arguments: 'a', env: [] }], [{ arguments: [1], env: [] }]])('fails as environment on a malformed applied %j', async (malformed) => {
+    const { client } = await relay({ features: ['launch-options'], applied: malformed })
+    const err = await client.launchApp('s1', 7).catch((e: unknown) => e)
+    expect((err as Error).message).toMatch(/malformed list of applied options/)
+    expect(isEnvironmentStepFailure(err)).toBe(true)
+  })
+
+  it('returns the applied keys of a launch that sent none', async () => {
+    const { client } = await relay({ features: ['launch-options'], applied: true })
+    expect(await client.launchApp('s1', 7)).toEqual({ arguments: [], env: [] })
+  })
+
+  it('refuses before sending when the relay does not carry them', async () => {
+    const { client, received } = await relay({ features: ['device-lease'] })
+    const err = await client.launchApp('s1', 7, { arguments: { flag: true } }).catch((e: unknown) => e)
+    expect((err as Error).message).toMatch(/relay is too old/)
+    // An environment failure (exit 2), not a product one: the app did nothing wrong.
+    expect(isEnvironmentStepFailure(err)).toBe(true)
+    expect(received.some((m) => m['type'] === 'app:launch')).toBe(false)
+  })
+
+  it('fails a launch the agent answered without naming what it applied', async () => {
+    const { client } = await relay({ features: ['launch-options'] })
+    const err = await client.launchApp('s1', 7, { env: { A: '1' } }).catch((e: unknown) => e)
+    expect((err as Error).message).toMatch(/without the launch arguments/)
+    expect(isEnvironmentStepFailure(err)).toBe(true)
+  })
+
+  // The relay supports the options but the device's agent does not: a version mismatch, so exit 2. Any other
+  // refusal stays what a launch failure always was.
+  it('counts the relay\'s agent-outdated refusal as an environment failure, and no other', async () => {
+    const outdated = await relay({ features: ['launch-options'], refuse: { message: 'agent too old', reason: 'agent-outdated' } })
+    expect(isEnvironmentStepFailure(await outdated.client.launchApp('s1', 7, { arguments: { a: 1 } }).catch((e: unknown) => e))).toBe(true)
+    outdated.client.disconnect()
+    for (const c of wss!.clients) c.terminate()
+    await new Promise<void>((r) => wss!.close(() => r()))
+    wss = null
+    const other = await relay({ features: ['launch-options'], refuse: { message: 'env is iOS-only' } })
+    const err = await other.client.launchApp('s1', 7, { env: { A: '1' } }).catch((e: unknown) => e)
+    expect((err as Error).message).toMatch(/env is iOS-only/)
+    expect(isEnvironmentStepFailure(err)).toBe(false)
+  })
+
+  it('asks the relay nothing for a plain launch, and needs no applied keys', async () => {
+    const { client, received } = await relay({})
+    await client.launchApp('s1', 7)
+    expect(received.some((m) => m['type'] === 'agents:list')).toBe(false)
+    expect(Object.keys(received.find((m) => m['type'] === 'app:launch')!)).toEqual(['type', 'sessionId', 'requestId', 'buildId'])
+  })
+})
+
+describe('RelayClient.chrome — the device\'s buttons, for checking a flow before it runs', () => {
+  let wss: WebSocketServer | null = null
+
+  afterEach(async () => {
+    const s = wss
+    wss = null
+    if (!s) return
+    for (const c of s.clients) c.terminate()
+    await new Promise<void>((r) => s.close(() => r()))
+  })
+
+  async function joined(chromeAfterMs: number | null) {
+    wss = new WebSocketServer({ port: 0 })
+    wss.on('connection', (ws) => {
+      ws.on('message', (data) => {
+        const msg = JSON.parse(String(data)) as Record<string, unknown>
+        if (msg['type'] !== 'session:start') return
+        ws.send(JSON.stringify({ type: 'session:joined', sessionId: msg['sessionId'], capabilities: [] }))
+        if (chromeAfterMs !== null) {
+          setTimeout(() => ws.send(JSON.stringify({ type: 'session:chrome', sessionId: msg['sessionId'], payload: { buttons: [], streamType: 'h264' } })), chromeAfterMs)
+        }
+      })
+    })
+    const port = (wss.address() as { port: number }).port
+    const client = new RelayClient(`ws://localhost:${port}`, '')
+    await client.connect()
+    await client.joinSession('s1')
+    return client
+  }
+
+  it('keeps the chrome the relay sent at join, with nothing waiting for it', async () => {
+    const client = await joined(0)
+    await new Promise((r) => setTimeout(r, 30))
+    expect(await client.chrome('s1', 1)).toEqual({ buttons: [], streamType: 'h264' })
+    client.disconnect()
+  })
+
+  it('waits for one still to come, and answers null when none does', async () => {
+    const late = await joined(40)
+    expect(await late.chrome('s1', 2000)).toEqual({ buttons: [], streamType: 'h264' })
+    late.disconnect()
+    const first = wss!
+    for (const c of first.clients) c.terminate()
+    await new Promise<void>((r) => first.close(() => r()))
+    const never = await joined(null)
+    expect(await never.chrome('s1', 30)).toBeNull()
+    never.disconnect()
+  })
+})
+
+describe('RelayClient.setOrientation / setPosture — wait for the state, not the first event', () => {
+  let wss: WebSocketServer | null = null
+  afterEach(async () => {
+    const s = wss
+    wss = null
+    if (!s) return
+    for (const c of s.clients) c.terminate()
+    await new Promise<void>((r) => s.close(() => r()))
+  })
+
+  const iosChrome = (streamRotation?: number, extra: Record<string, unknown> = {}) => ({
+    framePng: '', bezelWidth: 1, bezelHeight: 1, compositeWidth: 1, compositeHeight: 1,
+    padding: { left: 0, right: 0, top: 0, bottom: 0 }, screenRect: { x: 0, y: 0, width: 1, height: 1 },
+    screenCornerRadius: 0, logicalWidth: 1, logicalHeight: 1, buttons: [], ...(streamRotation === undefined ? {} : { streamRotation }), ...extra,
+  })
+
+  /** A relay that sends `initial` after the join and answers each request with the frames `answer` returns. */
+  async function relay(initial: Record<string, unknown>[], answer: (m: Record<string, unknown>) => Record<string, unknown>[]) {
+    const received: Record<string, unknown>[] = []
+    wss = new WebSocketServer({ port: 0 })
+    wss.on('connection', (ws) => {
+      ws.on('message', (data) => {
+        const msg = JSON.parse(String(data)) as Record<string, unknown>
+        received.push(msg)
+        if (msg['type'] === 'session:start') {
+          ws.send(JSON.stringify({ type: 'session:joined', sessionId: 's1', capabilities: [] }))
+          for (const f of initial) ws.send(JSON.stringify({ sessionId: 's1', ...f }))
+          return
+        }
+        for (const f of answer(msg)) setTimeout(() => ws.send(JSON.stringify({ sessionId: 's1', ...f })), 20)
+      })
+    })
+    const client = new RelayClient(`ws://localhost:${(wss.address() as { port: number }).port}`, '')
+    await client.connect()
+    await client.joinSession('s1')
+    await new Promise((r) => setTimeout(r, 30))
+    return { client, received }
+  }
+
+  it('sends nothing when the device is already held that way', async () => {
+    const { client, received } = await relay([{ type: 'session:chrome', payload: iosChrome(270) }], () => [])
+    await client.setOrientation('s1', 'landscape', 500)
+    expect(received.some((m) => m['type'] === 'input:rotate')).toBe(false)
+  })
+
+  // An Android body coming upright sends several chromes on the way; only the one that names the target ends the wait.
+  it('turns, and waits past an intermediate chrome for the one that names the target', async () => {
+    const { client, received } = await relay([{ type: 'session:chrome', payload: { buttons: [], streamType: 'h264', bodyRotation: 90 } }], (m) =>
+      m['type'] === 'input:rotate'
+        ? [{ type: 'session:chrome', payload: { buttons: [], streamType: 'h264', bodyRotation: 90 } }, { type: 'session:chrome', payload: { buttons: [], streamType: 'h264', bodyRotation: 0 } }]
+        : [])
+    await client.setOrientation('s1', 'portrait', 1000)
+    expect(received.find((m) => m['type'] === 'input:rotate')).toMatchObject({ payload: { orientation: 'portrait' } })
+  })
+
+  it('turns an upside-down device to portrait rather than calling it done', async () => {
+    const { client, received } = await relay([{ type: 'session:chrome', payload: iosChrome(180) }], (m) =>
+      m['type'] === 'input:rotate' ? [{ type: 'session:chrome', payload: iosChrome(0) }] : [])
+    await client.setOrientation('s1', 'portrait', 1000)
+    expect(received.some((m) => m['type'] === 'input:rotate')).toBe(true)
+  })
+
+  it('refuses a device that cannot say which way it is held, as a device that lacks it', async () => {
+    const { client } = await relay([{ type: 'session:chrome', payload: iosChrome(90, { scaleBasis: 2000 }) }], () => [])
+    await expect(client.setOrientation('s1', 'landscape', 300)).rejects.toBeInstanceOf(DeviceLacksError)
+  })
+
+  it('fails as the environment when the turn never shows', async () => {
+    const { client } = await relay([{ type: 'session:chrome', payload: iosChrome(0) }], () => [])
+    const err = await client.setOrientation('s1', 'landscape', 200).catch((e: unknown) => e)
+    expect(isEnvironmentStepFailure(err)).toBe(true)
+    expect(err).not.toBeInstanceOf(DeviceLacksError)
+    expect((err as Error).message).toMatch(/did not report landscape/)
+  })
+
+  const two = (currentId: string) => ({ type: 'device:postures', payload: { postures: [{ id: 'closed', label: 'Folded' }, { id: 'open', label: 'Unfolded' }], currentId } })
+
+  // iOS sends an empty list before the device is ready and in the middle of a fold (measured).
+  it('waits past an empty list, then folds and waits for the posture to be current', async () => {
+    const { client, received } = await relay([{ type: 'device:postures', payload: { postures: [], currentId: null } }], (m) =>
+      m['type'] === 'input:posture' ? [{ type: 'device:postures', payload: { postures: [], currentId: null } }, two('closed')] : [])
+    const pending = client.setPosture('s1', 'folded', 1000)
+    // A second empty list while it waits must not end the wait either: only one with postures in it does.
+    const push = (f: Record<string, unknown>) => { for (const c of wss!.clients) c.send(JSON.stringify({ sessionId: 's1', ...f })) }
+    setTimeout(() => push({ type: 'device:postures', payload: { postures: [], currentId: null } }), 30)
+    setTimeout(() => push(two('open')), 80)
+    await pending
+    expect(received.find((m) => m['type'] === 'input:posture')).toMatchObject({ payload: { postureId: 'closed' } })
+  })
+
+  it('sends nothing when the device is already in that posture', async () => {
+    const { client, received } = await relay([two('closed')], () => [])
+    await client.setPosture('s1', 'folded', 500)
+    expect(received.some((m) => m['type'] === 'input:posture')).toBe(false)
+  })
+
+  it('refuses a device with no postures as one that lacks them, and a list of three as uncertain', async () => {
+    const none = await relay([{ type: 'device:postures', payload: { postures: [], currentId: null } }], () => [])
+    await expect(none.client.setPosture('s1', 'unfolded', 200)).rejects.toBeInstanceOf(DeviceLacksError)
+    none.client.disconnect()
+    const first = wss!
+    for (const c of first.clients) c.terminate()
+    await new Promise<void>((r) => first.close(() => r()))
+    const three = await relay([{ type: 'device:postures', payload: { postures: [{ id: '1', label: 'a' }, { id: '2', label: 'b' }, { id: '3', label: 'c' }], currentId: '1' } }], () => [])
+    const err = await three.client.setPosture('s1', 'unfolded', 200).catch((e: unknown) => e)
+    expect((err as Error).message).toMatch(/offers 3 postures/)
+    expect(err).not.toBeInstanceOf(DeviceLacksError)
   })
 })

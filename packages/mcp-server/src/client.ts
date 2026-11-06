@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import type {
-  BrowserToRelay, DeviceSummary, InputErrorReason, SessionTerminatedReason, UIElement,
+  BootRefusalReason, BrowserToRelay, ChromePayload, DeviceSummary, PosturesPayload, InputErrorReason, LaunchApplied, LaunchOptions, SessionTerminatedReason, UIElement,
 } from '@tapflowio/protocol'
-import { EnvironmentStepError, TransientQueryError, authHeader, fetchWithToken, fixedToken, tokenRefusal, type TokenSource } from '@tapflowio/flow-runner'
+import { AdmissionRefusedError, DeviceLacksError, EnvironmentStepError, TransientQueryError, markEnvironmentFailure, authHeader, fetchWithToken, fixedToken, lookupBuild, tokenRefusal, type BuildLookup, type TokenSource } from '@tapflowio/flow-runner'
 
 // Protocol owns the wire shape; this file used to declare an identical copy under a name the
 // relay uses for a *different* shape. Kept exported as `DeviceInfo` because that is this
 // package's public name for it.
 export type { DeviceSummary as DeviceInfo }
 import { WebSocket } from 'ws'
+import { chromeOrientation, interfaceTurnOf, type InterfaceTurn } from '@tapflowio/protocol/screen'
 
 export interface AgentSession {
   agentName?: string
@@ -21,6 +22,8 @@ export interface BuildInfo {
   versionName: string
   buildNumber: string
   platform: string
+  /** The build's own bundle ID: the one a flow's `appId` must match on this build's platform. */
+  bundleId: string | null
   statusLabel: string | null
   createdAt: string
 }
@@ -28,9 +31,78 @@ export interface BuildInfo {
 export interface AppInfo {
   id: number
   name: string
+  /** The iOS ID when the app has different ones per platform (#1086); `bundleIds` has both. */
   bundleId: string
+  bundleIds: { ios: string | null; android: string | null }
   platform: string
   builds: BuildInfo[]
+}
+
+/**
+ * A run record as `list_runs` gives it (B3): enough to pick the run to read, nothing the dashboard alone uses. The
+ * relay's own shape is `GET /api/v1/runs` in relay `api/runs.ts`.
+ */
+export interface RunInfo {
+  id: string
+  status: string
+  failureKind: string | null
+  errorMessage: string | null
+  exitCode: number | null
+  build: string | null
+  buildId: number | null
+  ci: { branch: string | null; commit: string | null; jobUrl: string | null } | null
+  /** `skipped` is the flows the run chose not to replay (another app's, or filtered out by tag). */
+  flows: { passed: number; failed: number; skipped: number; total: number }
+  createdAt: string
+  finishedAt: string | null
+  /** The run's dashboard page, for the person the agent works for. */
+  url: string
+}
+
+export interface RunFlowInfo {
+  idx: number
+  name: string
+  file: string | null
+  status: string
+  failureKind?: string | null
+  failureMessage?: string | null
+  durationMs?: number
+  device?: { name: string | null; platform: string | null } | null
+  steps?: unknown[]
+  hasScreenshot?: boolean
+}
+
+export interface RunDetailInfo extends Omit<RunInfo, 'flows'> {
+  flows: RunFlowInfo[]
+}
+
+export interface RunFilter {
+  status?: string
+  buildId?: number
+  flow?: string
+  ci?: boolean
+  limit?: number
+  /** `nextCursor` from an earlier page: the runs older than it. */
+  before?: string
+}
+
+const RUNS_LIMIT_MAX = 50
+
+/** `GET /api/v1/runs` items and `/runs/:id`, as far as these read them. */
+interface RawRun {
+  id: string
+  status: string
+  failureKind: string | null
+  errorMessage: string | null
+  exitCode: number | null
+  ci: { branch: string | null; commit: string | null; jobUrl: string | null } | null
+  build: { id: number; appName: string | null; versionName: string | null; buildNumber: string | null } | null
+  flowsTotal: number
+  flowsPassed?: number
+  flowsFailed?: number
+  flowsSkipped?: number
+  createdAt: string
+  finishedAt: string | null
 }
 
 // One node of `ui:tree:response`. This used to be a hand-written mirror of `agent-core`'s `UIElement`,
@@ -42,6 +114,9 @@ type RelayMsg = Record<string, unknown>
 const UI_ROLES = new Set(['button', 'text', 'input', 'image', 'checkbox', 'switch', 'slider', 'list', 'cell', 'tab', 'other'])
 const PERMANENT_QUERY_STATUSES = new Set([400, 401, 403, 404, 409])
 const MAX_TIMER_MS = 2_147_483_647
+// Same cap as a flow's `durationMs`: a hold or a pinch keeps a pointer down for its whole length, and nothing lifts one
+// a client left open.
+const MAX_GESTURE_MS = 60_000
 
 function isUIElement(value: unknown): value is UIElement {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
@@ -52,6 +127,7 @@ function isUIElement(value: unknown): value is UIElement {
   if (typeof record.role !== 'string' || !UI_ROLES.has(record.role) || typeof record.label !== 'string' || typeof record.enabled !== 'boolean') return false
   if (record.identifier !== undefined && typeof record.identifier !== 'string') return false
   if (record.rawRole !== undefined && typeof record.rawRole !== 'string') return false
+  if (record.placeholder !== undefined && typeof record.placeholder !== 'string') return false
   const x = rect.x
   const y = rect.y
   const width = rect.width
@@ -111,6 +187,14 @@ interface Waiter {
   sessionId?: string
 }
 
+/** What a refused boot tells the calling agent, per `BootRefusalReason`: a reason added to the union is a compile
+ *  error here until it has words. */
+const BOOT_REFUSALS: Record<BootRefusalReason, string> = {
+  'host-booting': 'another device is still booting on this Mac. Call boot_device again in about 30 seconds.',
+  'host-memory-critical': 'this Mac is critically short of memory. Call boot_device again in about a minute, or stop a device you no longer need.',
+  'host-at-capacity': 'this Mac already runs as many automation devices as it allows, and all are in use. Call boot_device again once one is released, or use a device that is already up.',
+}
+
 /**
  * The caller left this session while a request was still in flight (#514).
  *
@@ -126,6 +210,7 @@ interface Waiter {
  * error instead would bury the cause. Both are needed, so the message states both — the same shape
  * `SessionEndedError` has, and the reason its guard is a bare rethrow.
  */
+
 export class SessionLeftError extends Error {}
 
 /**
@@ -493,6 +578,11 @@ export class TapflowClient {
    *  device per agent registration — slow enough that this does not become the never-shrinking set the ack
    *  ledger above rules out, because that one would have grown per *request*. */
   private readonly lifecycle = new Map<string, SessionLifecycle>()
+  /** The latest chrome the relay sent for each session — the device's buttons, which `run_flow` checks a
+   *  `pressButton` against before replaying. Same lifetime as `lifecycle`. */
+  private readonly chromes = new Map<string, ChromePayload>()
+  /** The latest postures the relay sent for each session — what `run_flow`'s `setPosture` picks an id from. */
+  private readonly postures = new Map<string, PosturesPayload>()
 
   private lifecycleOf(sessionId: string): SessionLifecycle {
     let s = this.lifecycle.get(sessionId)
@@ -576,6 +666,14 @@ export class TapflowClient {
   }
 
   private dispatch(msg: RelayMsg): void {
+    // Kept whether or not anything waits: the relay sends a session's chrome once, at join or boot, and `run_flow`
+    // asks afterwards.
+    if (msg['type'] === 'session:chrome' && typeof msg['sessionId'] === 'string' && typeof msg['payload'] === 'object' && msg['payload'] !== null) {
+      this.chromes.set(msg['sessionId'], msg['payload'] as ChromePayload)
+    }
+    if (msg['type'] === 'device:postures' && typeof msg['sessionId'] === 'string' && isPostures(msg['payload'])) {
+      this.postures.set(msg['sessionId'], msg['payload'])
+    }
     // Read before the waiter loop, and read whether or not anything is waiting — the same rule the ack
     // ledger below is written to, for the same reason. `terminated` settles every waiter for its session;
     // `rebound` settles nothing — the relay answers the stranded boots itself (#885) — and the copy that
@@ -704,6 +802,14 @@ export class TapflowClient {
     })
   }
 
+  /** What the relay says it understands beyond the base protocol. An older relay omits the list. */
+  private async relayFeatures(): Promise<string[]> {
+    this.send({ type: 'agents:list' })
+    const msg = await this.waitFor((m) => m['type'] === 'agents:listed', 5_000)
+    const features = msg['features']
+    return Array.isArray(features) ? features.filter((f): f is string => typeof f === 'string') : []
+  }
+
   async listDevices(): Promise<AgentSession[]> {
     this.send({ type: 'agents:list' })
     const msg = await this.waitFor((m) => m['type'] === 'agents:listed', 5_000)
@@ -712,7 +818,8 @@ export class TapflowClient {
 
   /** @returns where a person can watch this session in the dashboard — see `watchUrlFor`. */
   async connectDevice(sessionId: string): Promise<{ watchUrl: string }> {
-    this.send({ type: 'session:start', sessionId, clientKind: 'mcp' })
+    // Nothing here reads the stream (binary is dropped on arrival; screenshots are REST), so the relay sends none.
+    this.send({ type: 'session:start', sessionId, clientKind: 'mcp', stream: false })
     const msg = await this.waitFor(
       (m) =>
         (m['type'] === 'session:joined' && m['sessionId'] === sessionId) ||
@@ -819,6 +926,18 @@ export class TapflowClient {
     // tools guard reads it as environmental. Against an older relay nothing answers it and the
     // deadline runs, which is slow rather than wrong.
     if (msg['type'] === 'device:boot-error') {
+      // The relay's boot gate: the Mac is busy, not broken. Said so plainly, with what to do, because the caller
+      // is an agent that will otherwise read a failure and give up on the device.
+      const reason = msg['reason']
+      // Any reason, not only the ones this build knows: only the gate sets one, and a reason a newer relay added is
+      // still a busy Mac.
+      if (typeof reason === 'string') {
+        const known = Object.hasOwn(BOOT_REFUSALS, reason) ? reason as BootRefusalReason : null
+        throw new AdmissionRefusedError(
+          `boot refused (${reason}): ${known ? BOOT_REFUSALS[known] : 'this Mac is not taking boots right now. Call boot_device again in about a minute.'}`,
+          known ?? 'unrecognised-refusal',
+        )
+      }
       throw this.failed(sessionId, (msg['message'] as string) ?? 'Boot failed')
     }
     // The one thing that clears `needsReboot`, because it is the one thing that answers it: what a rebound
@@ -898,7 +1017,7 @@ export class TapflowClient {
    * its own input had timed out was consumed by the next input's waiter — which then reported the previous
    * input's outcome. The predicate below now requires the id, with no fallback for an absent one.
    */
-  private async awaitInputAck(sessionId: string, requestId: string): Promise<void> {
+  private async awaitInputAck(sessionId: string, requestId: string, extraMs = 0): Promise<void> {
     const strict = this.ackedSessions.has(sessionId)
     let msg: RelayMsg
     try {
@@ -911,7 +1030,7 @@ export class TapflowClient {
         (m) =>
           (m['type'] === 'input:done' || m['type'] === 'input:error') &&
           m['sessionId'] === sessionId && m['requestId'] === requestId,
-        2_000,
+        2_000 + extraMs,
         sessionId,
       )
     } catch (e) {
@@ -1020,7 +1139,8 @@ export class TapflowClient {
     await delay(interval)
     const requestId = randomUUID()
     this.send({ type: 'input:touch:end', sessionId, requestId, payload: { x: endX, y: endY } })
-    await this.awaitInputAck(sessionId, requestId)
+    // A swipe that stays put is a hold to Android's adb path, which replays it after the end arrives — as a long press.
+    await this.awaitInputAck(sessionId, requestId, durationMs)
   }
 
   // Awaits the agent's ack so a following input (e.g. pressKey Enter) is sent
@@ -1064,6 +1184,131 @@ export class TapflowClient {
     const requestId = randomUUID()
     this.send({ type: 'input:button', sessionId, requestId, payload: { name: button } })
     await this.awaitInputAck(sessionId, requestId)
+  }
+
+  /**
+   * A touch held still for `durationMs` — no moves: the app's own timer is what sees a long press. The ack may come up
+   * to `durationMs` later than a tap's, because Android's adb path replays the hold after the end arrives.
+   *
+   * Unlike flow-runner's `RelayClient`, a leave does not close a gesture this method left open: a tool call is
+   * awaited before the next, so nothing here leaves a session mid-hold. A client that killed the process mid-hold
+   * would leave the pointer down until the next touch, as a killed swipe always has.
+   */
+  async longPress(sessionId: string, x: number, y: number, durationMs: number): Promise<void> {
+    if (!Number.isFinite(durationMs) || !(durationMs > 0) || durationMs > MAX_GESTURE_MS) {
+      throw this.failed(sessionId, `long press duration must be a positive finite number no greater than ${MAX_GESTURE_MS}ms`)
+    }
+    const payload = { x, y }
+    this.send({ type: 'input:touch:start', sessionId, payload })
+    await delay(durationMs)
+    const requestId = randomUUID()
+    this.send({ type: 'input:touch:end', sessionId, requestId, payload })
+    await this.awaitInputAck(sessionId, requestId, durationMs)
+  }
+
+  /**
+   * Two fingers from `start` to `end` over `durationMs`, each `[x, y]` normalized. Both agents inject a move the
+   * moment it arrives, so the pace is set here; the last move is the end position, since `input:pinch:end` carries
+   * none.
+   */
+  async pinch(
+    sessionId: string,
+    start: [[number, number], [number, number]],
+    end: [[number, number], [number, number]],
+    durationMs: number,
+  ): Promise<void> {
+    if (!Number.isFinite(durationMs) || !(durationMs > 0) || durationMs > MAX_GESTURE_MS) {
+      throw this.failed(sessionId, `pinch duration must be a positive finite number no greater than ${MAX_GESTURE_MS}ms`)
+    }
+    const STEPS = 8
+    const interval = durationMs / STEPS
+    const at = (t: number) => ({
+      f0: { x: start[0][0] + (end[0][0] - start[0][0]) * t, y: start[0][1] + (end[0][1] - start[0][1]) * t },
+      f1: { x: start[1][0] + (end[1][0] - start[1][0]) * t, y: start[1][1] + (end[1][1] - start[1][1]) * t },
+    })
+    this.send({ type: 'input:pinch:start', sessionId, payload: at(0) })
+    for (let i = 1; i <= STEPS; i++) {
+      await delay(interval)
+      this.send({ type: 'input:pinch:move', sessionId, payload: at(i / STEPS) })
+    }
+    const requestId = randomUUID()
+    this.send({ type: 'input:pinch:end', sessionId, requestId })
+    await this.awaitInputAck(sessionId, requestId)
+  }
+
+  /**
+   * Turn the device to `orientation`, resolving once a chrome names it; nothing is sent when the latest already does.
+   * The same rules as flow-runner's `RelayClient.setOrientation`, which documents why (this client is a deliberate copy).
+   */
+  async setOrientation(sessionId: string, orientation: 'portrait' | 'landscape', timeoutMs: number): Promise<void> {
+    const chrome = await this.chrome(sessionId, timeoutMs)
+    if (!chrome) throw new EnvironmentStepError(this.failed(sessionId, `setOrientation: the device sent no chrome within ${timeoutMs / 1000}s, so which way it is held is unknown`).message)
+    const now = chromeOrientation(chrome)
+    if (now === undefined) {
+      const which = 'framePng' in chrome ? 'a multi-panel iOS device, whose turn includes its panel\'s own (#1116)' : 'an Android backend without a body turn (scrcpy)'
+      throw new DeviceLacksError(this.failed(sessionId, `setOrientation: this is ${which}, which does not report which way it is held, so a turn could not be confirmed`).message)
+    }
+    if (now === orientation) return
+    const turned = this.waitFor(
+      (m) => m['type'] === 'session:chrome' && m['sessionId'] === sessionId && typeof m['payload'] === 'object' && m['payload'] !== null
+        && chromeOrientation(m['payload'] as ChromePayload) === orientation,
+      timeoutMs, sessionId,
+    )
+    this.send({ type: 'input:rotate', sessionId, payload: { orientation } })
+    try {
+      await turned
+    } catch (e) {
+      if (e instanceof RequestTimeoutError) throw new EnvironmentStepError(this.failed(sessionId, `setOrientation: the device did not report ${orientation} within ${timeoutMs / 1000}s`).message)
+      throw e
+    }
+  }
+
+  /** Fold or unfold to the end of the device's posture list. Same rules as flow-runner's `RelayClient.setPosture`. */
+  async setPosture(sessionId: string, posture: 'folded' | 'unfolded', timeoutMs: number): Promise<void> {
+    let list = this.postures.get(sessionId)
+    if (!list || list.postures.length === 0) {
+      try {
+        const msg = await this.waitFor(
+          (m) => m['type'] === 'device:postures' && m['sessionId'] === sessionId && isPostures(m['payload']) && m['payload'].postures.length > 0,
+          timeoutMs, sessionId,
+        )
+        list = msg['payload'] as PosturesPayload
+      } catch (e) {
+        if (e instanceof RequestTimeoutError) {
+          throw new DeviceLacksError(this.failed(sessionId, `setPosture: this device reported no postures within ${timeoutMs / 1000}s — it does not fold`).message)
+        }
+        throw e
+      }
+    }
+    if (list.postures.length !== 2) {
+      throw new EnvironmentStepError(this.failed(sessionId, `setPosture: the device offers ${list.postures.length} postures, so which is ${posture} is not certain (expected two)`).message)
+    }
+    const target = (posture === 'folded' ? list.postures[0] : list.postures[1])!.id
+    if (list.currentId === target) return
+    const arrived = this.waitFor(
+      (m) => m['type'] === 'device:postures' && m['sessionId'] === sessionId && isPostures(m['payload']) && m['payload'].currentId === target,
+      timeoutMs, sessionId,
+    )
+    this.send({ type: 'input:posture', sessionId, payload: { postureId: target } })
+    try {
+      await arrived
+    } catch (e) {
+      if (e instanceof RequestTimeoutError) throw new EnvironmentStepError(this.failed(sessionId, `setPosture: the device did not report ${posture} within ${timeoutMs / 1000}s`).message)
+      throw e
+    }
+  }
+
+  /** The session's chrome, or the next to arrive within `timeoutMs`; `null` when none did. */
+  async chrome(sessionId: string, timeoutMs: number): Promise<ChromePayload | null> {
+    const known = this.chromes.get(sessionId)
+    if (known) return known
+    try {
+      const msg = await this.waitFor((m) => m['type'] === 'session:chrome' && m['sessionId'] === sessionId, timeoutMs, sessionId)
+      return msg['payload'] as ChromePayload
+    } catch (e) {
+      if (e instanceof RequestTimeoutError) return null
+      throw e
+    }
   }
 
   async openUrl(sessionId: string, url: string): Promise<void> {
@@ -1114,9 +1359,13 @@ export class TapflowClient {
     }
   }
 
-  async launchApp(sessionId: string, buildId: number): Promise<void> {
+  async launchApp(sessionId: string, buildId: number, options?: LaunchOptions): Promise<LaunchApplied | undefined> {
+    // An older relay's validator strips both fields and still answers done. Same check as flow-runner's client.
+    if (options && !(await this.relayFeatures()).includes('launch-options')) {
+      throw markEnvironmentFailure(this.failed(sessionId, 'This tapflow relay is too old to pass launch arguments — update the relay'))
+    }
     const requestId = randomUUID()
-    this.send({ type: 'app:launch', sessionId, requestId, buildId })
+    this.send({ type: 'app:launch', sessionId, requestId, buildId, ...options })
     const msg = await this.waitFor(
       (m) =>
         (m['type'] === 'app:launch-done' || m['type'] === 'app:launch-error') &&
@@ -1125,8 +1374,21 @@ export class TapflowClient {
       sessionId,
     )
     if (msg['type'] === 'app:launch-error') {
-      throw this.failed(sessionId, (msg['message'] as string) ?? 'Launch failed')
+      const err = this.failed(sessionId, (msg['message'] as string) ?? 'Launch failed')
+      throw msg['reason'] === 'agent-outdated' ? markEnvironmentFailure(err) : err
     }
+    // The agent names the keys it applied; an agent that predates them launched without them.
+    if (options && msg['applied'] === undefined) {
+      throw markEnvironmentFailure(this.failed(sessionId, 'The device\'s tapflow agent launched the app without the launch arguments — update tapflow on that Mac'))
+    }
+    const applied = msg['applied']
+    if (applied === undefined) return undefined
+    // Read off an agent's reply, which nothing on the way validates; a malformed one would throw later, after the
+    // app is up, and be counted as the app failing.
+    if (!isLaunchApplied(applied)) {
+      throw markEnvironmentFailure(this.failed(sessionId, 'The device\'s tapflow agent answered the launch with a malformed list of applied options — update tapflow on that Mac'))
+    }
+    return applied
   }
 
   async screenshot(sessionId: string, format: 'png' | 'jpeg' = 'png', signal?: AbortSignal): Promise<Buffer> {
@@ -1151,6 +1413,11 @@ export class TapflowClient {
   }
 
   async queryUITree(sessionId: string, signal?: AbortSignal): Promise<UIElement[]> {
+    return (await this.queryUITreeWithTurn(sessionId, signal)).elements
+  }
+
+  /** The tree with the app's interface turn beside it, when the agent sent one (`UiTreeResponse.interfaceTurn`). */
+  async queryUITreeWithTurn(sessionId: string, signal?: AbortSignal): Promise<{ elements: UIElement[]; interfaceTurn?: InterfaceTurn }> {
     const httpBase = this.relayUrl.replace(/^wss?/, (p) => (p === 'wss' ? 'https' : 'http'))
     const url = new URL(`/api/v1/sessions/${sessionId}/ui-tree`, httpBase)
     let res: Response
@@ -1192,7 +1459,114 @@ export class TapflowClient {
       const cause = this.failed(sessionId, 'UI tree query returned an invalid response shape')
       throw new EnvironmentStepError(`UI tree query failed: ${cause.message}`, { cause })
     }
-    return body.elements
+    const interfaceTurn = interfaceTurnOf((body as { interfaceTurn?: unknown }).interfaceTurn)
+    return interfaceTurn === undefined ? { elements: body.elements } : { elements: body.elements, interfaceTurn }
+  }
+
+  /**
+   * Tells the session's watchers what is about to happen (A2): a `run_flow` step's `activityLabel`, never anything
+   * typed. Fire and forget — no relay answers it and an older one drops it.
+   */
+  activity(sessionId: string, label: string): void {
+    const cut = [...label.trim()].slice(0, 200).join('')
+    if (!cut) return
+    try { this.send({ type: 'session:activity', sessionId, label: cut }) } catch { /* not connected: nothing to tell */ }
+  }
+
+  /** Run records `tapflow flow run` left on the relay, newest first (B3). Read-only. */
+  async listRuns(filter: RunFilter): Promise<{ runs: RunInfo[]; nextCursor: string | null }> {
+    const url = new URL('/api/v1/runs', this.httpBase())
+    if (filter.status) url.searchParams.set('status', filter.status)
+    if (filter.buildId !== undefined) url.searchParams.set('build', String(filter.buildId))
+    if (filter.flow) url.searchParams.set('flow', filter.flow)
+    if (filter.ci !== undefined) url.searchParams.set('ci', filter.ci ? '1' : '0')
+    url.searchParams.set('limit', String(Math.min(Math.max(1, Math.floor(filter.limit ?? 10)), RUNS_LIMIT_MAX)))
+    if (filter.before) url.searchParams.set('before', filter.before)
+    const res = await fetchWithToken(this.tokens, url.toString(), {})
+    if (!res.ok) throw this.restRefusal('runs', res.status)
+    const body = (await res.json()) as { items?: RawRun[]; nextCursor?: string | null }
+    // The cursor goes back out: without it an agent can reach only the newest page of what matches.
+    const runs = (body.items ?? []).map((r) => ({
+      ...this.runHead(r),
+      flows: { passed: r.flowsPassed ?? 0, failed: r.flowsFailed ?? 0, skipped: r.flowsSkipped ?? 0, total: r.flowsTotal },
+      createdAt: r.createdAt,
+      finishedAt: r.finishedAt,
+    }))
+    return { runs, nextCursor: body.nextCursor ?? null }
+  }
+
+  /** One run record with each flow's steps and failure, without the fields only the dashboard reads (B3). */
+  async getRun(runId: string): Promise<RunDetailInfo> {
+    const res = await fetchWithToken(this.tokens, this.runPath(runId), {})
+    if (res.status === 404) throw new Error(`no run with id "${runId}" on this relay`)
+    if (!res.ok) throw this.restRefusal('the run', res.status)
+    const r = (await res.json()) as RawRun & { flows?: Array<Record<string, unknown>> }
+    return {
+      ...this.runHead(r),
+      createdAt: r.createdAt,
+      finishedAt: r.finishedAt,
+      // Listed field by field: the relay's flow also carries `video`, and the run `watchSessionId`, which mean
+      // nothing to an agent reading what happened.
+      flows: (r.flows ?? []).map((f) => {
+        const device = f['device'] as { name?: string | null; platform?: string | null } | null | undefined
+        return {
+          idx: f['idx'] as number,
+          name: f['name'] as string,
+          file: (f['file'] as string | null) ?? null,
+          status: f['status'] as string,
+          ...('failureKind' in f ? { failureKind: f['failureKind'] as string | null } : {}),
+          ...('failureMessage' in f ? { failureMessage: f['failureMessage'] as string | null } : {}),
+          ...('durationMs' in f ? { durationMs: f['durationMs'] as number } : {}),
+          ...('device' in f ? { device: device ? { name: device.name ?? null, platform: device.platform ?? null } : null } : {}),
+          ...('steps' in f ? { steps: f['steps'] as unknown[] } : {}),
+          ...('hasScreenshot' in f ? { hasScreenshot: f['hasScreenshot'] as boolean } : {}),
+        }
+      }),
+    }
+  }
+
+  /** The screen a flow of a run was on when it failed or ended, or null when the relay has none (never sent, removed). */
+  async runScreenshot(runId: string, idx: number): Promise<{ data: Buffer; mimeType: string } | null> {
+    const res = await fetchWithToken(this.tokens, `${this.runPath(runId)}/flows/${idx}/screenshot`, {})
+    if (res.status === 404) return null
+    if (!res.ok) throw this.restRefusal('the screenshot', res.status)
+    return { data: Buffer.from(await res.arrayBuffer()), mimeType: res.headers.get('content-type') ?? 'image/png' }
+  }
+
+  private httpBase(): string {
+    return this.relayUrl.replace(/^wss?/, (p) => (p === 'wss' ? 'https' : 'http'))
+  }
+
+  private runPath(runId: string): string {
+    return new URL(`/api/v1/runs/${encodeURIComponent(runId)}`, this.httpBase()).toString()
+  }
+
+  private restRefusal(what: string, status: number): Error {
+    return new Error(status === 401 ? `Failed to fetch ${what}: ${tokenRefusal(this.tokens)}` : `Failed to fetch ${what}: ${status}`)
+  }
+
+  private runHead(r: RawRun): Omit<RunInfo, 'flows' | 'createdAt' | 'finishedAt'> {
+    const b = r.build
+    return {
+      id: r.id,
+      status: r.status,
+      failureKind: r.failureKind,
+      errorMessage: r.errorMessage,
+      exitCode: r.exitCode,
+      build: b ? [b.appName, b.versionName, b.buildNumber ? `(${b.buildNumber})` : null].filter(Boolean).join(' ') || `build ${b.id}` : null,
+      buildId: b?.id ?? null,
+      ci: r.ci ? { branch: r.ci.branch, commit: r.ci.commit, jobUrl: r.ci.jobUrl } : null,
+      // Built from the address this server dialled, as `watchUrlFor` falls back to: the person handed it runs this server.
+      // Unlike a watch link, there is no public address from the relay to prefer — the runs API carries none — so a
+      // server that reaches the relay by an internal name (`ws://relay:4000` in a compose network) hands out a link only
+      // that network opens. The docs say so.
+      url: new URL(`/automation/runs/${encodeURIComponent(r.id)}`, this.httpBase()).toString(),
+    }
+  }
+
+  /** The build's bundle id for `run_flow`'s app check. Only a 404 is an answer; see flow-runner's `lookupBuild`. */
+  lookupBuild(buildId: number): Promise<BuildLookup> {
+    return lookupBuild(this.relayUrl.replace(/^wss?/, (p) => (p === 'wss' ? 'https' : 'http')), this.tokens, buildId)
   }
 
   async listBuilds(): Promise<AppInfo[]> {
@@ -1203,8 +1577,9 @@ export class TapflowClient {
 
     const appsRes = await get(new URL('/api/v1/apps', httpBase).toString())
     if (!appsRes.ok) throw refused('apps', appsRes.status)
-    // GET /apps → { items } (unpaginated); the bundle id column is bundle_id_key.
-    const apps = ((await appsRes.json()) as { items?: Array<{ id: number; name: string; bundle_id_key: string; platform: string }> }).items ?? []
+    // GET /apps → { items } (unpaginated). `bundle_ids` is per platform; `bundle_id_key` is its iOS-first summary, and
+    // a relay from before #1086 sends only that.
+    const apps = ((await appsRes.json()) as { items?: Array<{ id: number; name: string; bundle_id_key: string; bundle_ids?: { ios: string | null; android: string | null }; platform: string }> }).items ?? []
 
     // GET /builds is paginated (limit ≤ 100, default 20) — page through `total`
     // so list_builds returns every build, not just the newest page.
@@ -1214,6 +1589,7 @@ export class TapflowClient {
       version_name: string
       build_number: string
       platform: string
+      bundle_id: string | null
       status_label: string | null
       uploaded_at: string
     }
@@ -1234,6 +1610,7 @@ export class TapflowClient {
       id: app.id,
       name: app.name,
       bundleId: app.bundle_id_key,
+      bundleIds: app.bundle_ids ?? { ios: null, android: null },
       platform: app.platform,
       builds: builds
         .filter((b) => b.app_id === app.id)
@@ -1242,9 +1619,19 @@ export class TapflowClient {
           versionName: b.version_name,
           buildNumber: b.build_number,
           platform: b.platform,
+          bundleId: b.bundle_id ?? null,
           statusLabel: b.status_label,
           createdAt: b.uploaded_at,
         })),
     }))
   }
+}
+
+function isLaunchApplied(v: unknown): v is LaunchApplied {
+  const names = (x: unknown) => Array.isArray(x) && x.every((s) => typeof s === 'string')
+  return typeof v === 'object' && v !== null && names((v as Record<string, unknown>)['arguments']) && names((v as Record<string, unknown>)['env'])
+}
+
+function isPostures(v: unknown): v is PosturesPayload {
+  return typeof v === 'object' && v !== null && Array.isArray((v as PosturesPayload).postures)
 }

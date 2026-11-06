@@ -12,6 +12,10 @@ import { framelessChrome } from '@/lib/framelessChrome';
 import { skeletonSize } from '@/lib/deviceSkeleton';
 import type { BinaryFrameHandler } from '@/lib/envelope';
 import type { AndroidChrome, ChromeData, ChromePayload } from '@/lib/types';
+import { iosScreenLayout } from '@/lib/iosScreenLayout';
+import { iosTurn, turnPoint, type Turn } from '@/lib/coordinate-transform';
+import { TapMarks } from '@/components/watch/TapMarks';
+import { placeOnIosFrame, type WatchMarks } from '@/lib/watchActions';
 
 interface WatchedDeviceProps {
   chrome: ChromePayload | null;
@@ -26,15 +30,17 @@ interface WatchedDeviceProps {
   /** Remounts the screen (a new decoder) when it changes, keeping what this component learned — the stream's size
    *  for a frameless device — so a replay's seek does not redraw the frame at a guessed size first. */
   screenKey?: string | number;
+  /** The holder's pointer to draw on the device (A2). The live watch page passes it; a replay does not. */
+  marks?: WatchMarks;
 }
 
 /**
  * **The device a watcher sees: the screen and nothing that sends.** The same drawing the QA session uses
  * (`IOSDeviceScreen` / `AndroidDeviceScreen`), with none of the controls — no toolbar, no input, no
- * recording. Rotation is the holder's own state and not on the wire, so the device is drawn upright; no
- * AI client rotates today.
+ * recording. A device that reports its own turn (iOS `streamRotation`, Android `bodyRotation`) is drawn as
+ * reported; one that does not is drawn upright, since the holder's toggle is its own state and not on the wire.
  */
-export function WatchedDevice({ chrome, deviceReady, platform, formFactor, binaryFrameHandlerRef, replay = false, screenKey }: WatchedDeviceProps) {
+export function WatchedDevice({ chrome, deviceReady, platform, formFactor, binaryFrameHandlerRef, replay = false, screenKey, marks }: WatchedDeviceProps) {
   const [streamSize, setStreamSize] = useState<{ width: number; height: number } | null>(null);
   // Choosing which screen to mount is routing, not drawing — the same split `DeviceViewer` makes, and for
   // the same reason: an iOS agent that could not build a frame sends none, and the stream must still show.
@@ -46,10 +52,10 @@ export function WatchedDevice({ chrome, deviceReady, platform, formFactor, binar
     : null);
 
   if (ios) {
-    return <WatchedIOS key={screenKey} chrome={ios} formFactor={formFactor} binaryFrameHandlerRef={binaryFrameHandlerRef} onStreamSize={setStreamSize} replay={replay} />;
+    return <WatchedIOS key={screenKey} chrome={ios} formFactor={formFactor} binaryFrameHandlerRef={binaryFrameHandlerRef} onStreamSize={setStreamSize} replay={replay} marks={marks} />;
   }
   if (android) {
-    return <WatchedAndroid key={screenKey} chrome={android} deviceReady={deviceReady} binaryFrameHandlerRef={binaryFrameHandlerRef} />;
+    return <WatchedAndroid key={screenKey} chrome={android} deviceReady={deviceReady} binaryFrameHandlerRef={binaryFrameHandlerRef} marks={marks} />;
   }
   return (
     <div aria-hidden="true" style={{ background: '#1c1c1e', borderRadius: '34px', padding: '12px' }}>
@@ -58,39 +64,54 @@ export function WatchedDevice({ chrome, deviceReady, platform, formFactor, binar
   );
 }
 
-function WatchedIOS({ chrome, formFactor, binaryFrameHandlerRef, onStreamSize, replay }: {
+function WatchedIOS({ chrome, formFactor, binaryFrameHandlerRef, onStreamSize, replay, marks }: {
   chrome: ChromeData;
   formFactor?: FormFactor;
   binaryFrameHandlerRef: MutableRefObject<BinaryFrameHandler | undefined>;
   onStreamSize: (size: { width: number; height: number }) => void;
   replay: boolean;
+  marks?: WatchMarks;
 }) {
   const { fps, frameCount } = useFps();
   const screen = useIOSScreen({ chrome, binaryFrameHandlerRef, fps, frameCount, onCanvasResize: onStreamSize });
+  // The overlay spans the whole frame on iOS, so a point goes through where the screen sits in it.
+  const place = placeOnIosFrame(iosScreenLayout(chrome));
   return (
     <>
       {/* `joined` is what lets the screen say a live stream stalled; a replay is never waiting on one. */}
-      <IOSDeviceScreen screen={screen} chrome={chrome} formFactor={formFactor} isLandscape={false} joined={!replay} fps={fps} />
+      <IOSDeviceScreen
+        screen={screen} chrome={chrome} formFactor={formFactor} turn={iosTurn(chrome.streamRotation, false)} joined={!replay} fps={fps}
+        overlay={marks ? <TapMarks marks={marks} place={place} /> : undefined}
+      />
       {screen.decoderUnsupported && <UnsupportedDecoder />}
     </>
   );
 }
 
-function WatchedAndroid({ chrome, deviceReady, binaryFrameHandlerRef }: {
+function WatchedAndroid({ chrome, deviceReady, binaryFrameHandlerRef, marks }: {
   chrome: AndroidChrome;
   deviceReady: boolean;
   binaryFrameHandlerRef: MutableRefObject<BinaryFrameHandler | undefined>;
+  marks?: WatchMarks;
 }) {
   const { frameCount } = useFps();
   const screen = useAndroidScreen({
     binaryFrameHandlerRef, frameCount,
     screenWidth: chrome.screenWidth, screenHeight: chrome.screenHeight,
     streamRotation: chrome.streamRotation ?? 0, cornerRadius: chrome.cornerRadius,
-    userWantsLandscape: false, rotatePending: false,
+    userWantsLandscape: false, rotatePending: false, bodyRotation: chrome.bodyRotation,
   });
   return (
     <>
-      <AndroidDeviceScreen screen={screen} deviceReady={deviceReady} posturePending={false} />
+      {/* The overlay is the screen itself on Android, and a watcher's device is upright — the input's own space. */}
+      <AndroidDeviceScreen
+        screen={screen} deviceReady={deviceReady} posturePending={false}
+        overlay={marks ? <TapMarks marks={marks} place={(x, y) => {
+          // Marks are in the screen Android draws (the input's space); body mode's shell is the frame.
+          const p = turnPoint({ x, y }, ((360 - screen.screenTurn) % 360) as Turn)
+          return { left: p.x, top: p.y }
+        }} /> : undefined}
+      />
       {screen.decoderUnsupported && <UnsupportedDecoder />}
     </>
   );

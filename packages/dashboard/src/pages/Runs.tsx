@@ -29,7 +29,7 @@ const NEWEST = 'newest'
 /**
  * **What `tapflow flow run` did, for the whole team.** CI runs by default: those are the tests the team handed to
  * automation, while a local run is someone making a test and is one click away. The filters live in the URL, so a
- * filtered list is a link to send — App Center's build row links here with `?build=`.
+ * filtered list is a link to send — a run's page links here with `?build=` for the same build's other runs.
  */
 export function Runs() {
   const [params, setParams] = useSearchParams()
@@ -167,6 +167,8 @@ export function Runs() {
             <ListStateRow
               view={view}
               colSpan={6}
+              // A run's row is its 22px status badge plus the cell padding.
+              rowHeight={54}
               noun="flow runs"
               emptyText={onAPage ? 'No runs on this page any more. Newer goes back to the newest runs.' : emptyText(source, Boolean(status || flow || build !== undefined))}
               onRetry={() => void runsQuery.refetch()}
@@ -267,8 +269,16 @@ function RunRow({ run }: { run: RunListItem }) {
           {build}
         </Link>
       </TableCell>
-      {/* Passed of planned, nothing else: the status column already says how the run ended. */}
-      <TableCell><TechLabel>{run.flowsPassed}/{run.flowsTotal}</TechLabel></TableCell>
+      {/* Passed of planned: the status column already says how the run ended. Skipped flows are named, or a run that
+          skipped two of three would read as one that lost them. */}
+      <TableCell>
+        <TechLabel>{run.flowsPassed}/{run.flowsTotal}</TechLabel>
+        {run.flowsSkipped > 0 && <span className="ml-1 text-xs text-muted-foreground">({run.flowsSkipped} skipped)</span>}
+        {/* A parallel run: its time is not one device's, so say how many shared it. */}
+        {(run.deviceReset?.devices?.length ?? 0) > 1 && (
+          <span className="ml-1 text-xs text-muted-foreground">on {run.deviceReset!.devices!.length} devices</span>
+        )}
+      </TableCell>
       <TableCell className="text-sm text-muted-foreground">{runSourceLabel(run)}</TableCell>
       <TableCell className="text-sm text-muted-foreground">{formatAgo(run.createdAt)}</TableCell>
       <TableCell><TechLabel>{runDuration(run)}</TechLabel></TableCell>

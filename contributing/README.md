@@ -90,6 +90,7 @@ Named imperatively from `AGENTS.md` — these describe a gate you are about to h
 | File | type | topics |
 |------|------|--------|
 | [simkit-internals.md](./simkit-internals.md) | reference | ios, simulator, reverse-engineering |
+| [ios-orientation-sources.md](./ios-orientation-sources.md) | reference | ios, rotation, simulator, reverse-engineering |
 | [simulator-audio.md](./simulator-audio.md) | rationale | audio, ios, android |
 | [ios-device-recovery.md](./ios-device-recovery.md) | rationale | ios, lifecycle, recovery |
 | [macos-settings-deep-link-diagnosis.md](./macos-settings-deep-link-diagnosis.md) | diagnosis | macos, ios, system-extension, setup, cli |
@@ -121,6 +122,8 @@ Named imperatively from `AGENTS.md` — these describe a gate you are about to h
 | [monorepo-project-references.md](./monorepo-project-references.md) | rationale | monorepo, typescript, build |
 | [runtime-platform-registration.md](./runtime-platform-registration.md) | rationale | agent-core, architecture, extensibility |
 | [agent-keep-awake.md](./agent-keep-awake.md) | rationale | macos, performance, power |
+| [agent-event-loop-blocking.md](./agent-event-loop-blocking.md) | diagnosis | performance, streaming, agent-core, measurement |
+| [simulator-boot-contention.md](./simulator-boot-contention.md) | diagnosis | performance, capacity, resource-management, ios, android |
 
 ### Beyond the code
 

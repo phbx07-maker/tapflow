@@ -1,9 +1,10 @@
+import { DeviceLacksError } from '@tapflowio/flow-runner'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import type { IncomingMessage } from 'node:http'
 import { WebSocketServer, WebSocket } from 'ws'
 import { TapflowClient, REASON_ADVICE, SessionEndedError, SessionLeftError, reasonAdvice } from '../client.js'
 import { makeFlowDriver } from '../tools.js'
-import { EnvironmentStepError, TransientQueryError } from '@tapflowio/flow-runner'
+import { EnvironmentStepError, TransientQueryError, isEnvironmentStepFailure } from '@tapflowio/flow-runner'
 
 // inputAck models the agent's terminal-input ack: 'done' = new agent (booted), 'error' = rejects with prose only, 'error-with-reason' = rejects with the machine-readable reason too, 'none' = older agent that never acks (degradation).
 function createMockRelay(): {
@@ -19,7 +20,7 @@ function createMockRelay(): {
   const received: Record<string, unknown>[] = []
   let conn: WebSocket | null = null
   let inputAck: 'done' | 'error' | 'error-with-reason' | 'none' = 'done'
-  const TERMINAL = new Set(['input:touch:end', 'input:key', 'input:button'])
+  const TERMINAL = new Set(['input:touch:end', 'input:key', 'input:button', 'input:pinch:end'])
 
   wss.on('connection', (ws) => {
     conn = ws
@@ -141,7 +142,8 @@ describe('TapflowClient', () => {
       ])
       // `clientKind` is what makes the session watchable by a teammate — without it the relay treats this
       // client as one that predates watching, and the dashboard offers no Watch link.
-      expect(msg).toMatchObject({ type: 'session:start', sessionId: 'sess-1', clientKind: 'mcp' })
+      // X1: nothing in the MCP server reads the stream, so it asks the relay for none.
+      expect(msg).toMatchObject({ type: 'session:start', sessionId: 'sess-1', clientKind: 'mcp', stream: false })
     })
 
     it('returns the watch link the relay gives', async () => {
@@ -280,6 +282,28 @@ describe('TapflowClient', () => {
     it('throws on device:boot-error', async () => {
       setTimeout(() => relay.send({ type: 'device:boot-error', sessionId: 'sess-1', message: 'Boot failed' }), 10)
       await expect(client.bootDevice('sess-1', 'dev-1')).rejects.toThrow('Boot failed')
+    })
+
+    it('says a boot gate refusal is a busy Mac, and to try again', async () => {
+      setTimeout(() => relay.send({ type: 'device:boot-error', sessionId: 'sess-1', reason: 'host-booting', message: 'Another device is still booting on this Mac.' }), 10)
+      const failure = client.bootDevice('sess-1', 'dev-1')
+      await expect(failure).rejects.toThrow(/host-booting.*boot_device again/)
+      await expect(failure).rejects.toMatchObject({ reason: 'host-booting' })
+    })
+
+    it('says why when the Mac is short of memory', async () => {
+      setTimeout(() => relay.send({ type: 'device:boot-error', sessionId: 'sess-1', reason: 'host-memory-critical', message: 'short' }), 10)
+      const failure = client.bootDevice('sess-1', 'dev-1')
+      await expect(failure).rejects.toThrow(/host-memory-critical.*short of memory/)
+      await expect(failure).rejects.toMatchObject({ reason: 'host-memory-critical' })
+    })
+
+    // Only the gate sets a reason, so one a newer relay added is still a busy Mac to try again on, not a broken boot.
+    it('treats a refusal reason it does not know as a busy Mac', async () => {
+      setTimeout(() => relay.send({ type: 'device:boot-error', sessionId: 'sess-1', reason: 'some-future-reason', message: 'busy' }), 10)
+      const failure = client.bootDevice('sess-1', 'dev-1')
+      await expect(failure).rejects.toThrow(/some-future-reason.*boot_device again/)
+      await expect(failure).rejects.toMatchObject({ reason: 'unrecognised-refusal' })
     })
 
     it('ignores device:ready for a different sessionId and resolves on the correct one', async () => {
@@ -614,6 +638,113 @@ describe('TapflowClient', () => {
     })
   })
 
+  describe('longPress', () => {
+    it('holds one point for the duration with no moves, and refuses a hold past a minute', async () => {
+      const started = Date.now()
+      await client.longPress('sess-1', 0.3, 0.7, 100)
+      expect(Date.now() - started).toBeGreaterThanOrEqual(95)
+      const msgs = relay.sentMessages().filter((m) => String(m['type']).startsWith('input:'))
+      expect(msgs.map((m) => m['type'])).toEqual(['input:touch:start', 'input:touch:end'])
+      expect(msgs[1]).toMatchObject({ payload: { x: 0.3, y: 0.7 } })
+      await expect(client.longPress('sess-1', 0.3, 0.7, 60_001)).rejects.toThrow(/no greater than 60000ms/)
+    })
+
+    // Android's adb path replays the hold after the end arrives, so the ack comes that much later than a tap's.
+    it('waits for its ack a hold longer than a tap does', async () => {
+      const timeouts: number[] = []
+      const real = globalThis.setTimeout
+      const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+        timeouts.push(ms ?? 0)
+        return real(fn, ms)
+      }) as typeof setTimeout)
+      try {
+        await client.longPress('sess-1', 0.5, 0.5, 40)
+      } finally {
+        spy.mockRestore()
+      }
+      expect(timeouts).toContain(2_000 + 40)
+    })
+
+    // A swipe that stays put is replayed as a long press there too, as long as the swipe lasted.
+    it('a swipe waits for its ack its own duration longer than a tap does', async () => {
+      const timeouts: number[] = []
+      const real = globalThis.setTimeout
+      const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+        timeouts.push(ms ?? 0)
+        return real(fn, ms)
+      }) as typeof setTimeout)
+      try {
+        await client.swipe('sess-1', 0.5, 0.5, 0.5, 0.5, 80)
+      } finally {
+        spy.mockRestore()
+      }
+      expect(timeouts).toContain(2_000 + 80)
+    })
+  })
+
+  describe('pinch', () => {
+    // `pinch:end` carries no position, so the last move must be the end; and the agents inject each move as it
+    // arrives, so the pace is set here.
+    it('paces eight moves over the duration, ending on the end position', async () => {
+      const started = Date.now()
+      await client.pinch('sess-1', [[0.4, 0.5], [0.6, 0.5]], [[0.2, 0.5], [0.8, 0.5]], 80)
+      expect(Date.now() - started).toBeGreaterThanOrEqual(75)
+      const msgs = relay.sentMessages().filter((m) => String(m['type']).startsWith('input:pinch'))
+      expect(msgs[0]).toMatchObject({ type: 'input:pinch:start', payload: { f0: { x: 0.4, y: 0.5 }, f1: { x: 0.6, y: 0.5 } } })
+      const moves = msgs.filter((m) => m['type'] === 'input:pinch:move')
+      expect(moves).toHaveLength(8)
+      expect(moves.at(-1)).toMatchObject({ payload: { f0: { x: 0.2 }, f1: { x: 0.8 } } })
+      expect(msgs.at(-1)!['type']).toBe('input:pinch:end')
+    })
+  })
+
+  describe('chrome', () => {
+    it('keeps the chrome the relay sent, and answers null when none comes', async () => {
+      expect(await client.chrome('sess-1', 20)).toBeNull()
+      relay.send({ type: 'session:chrome', sessionId: 'sess-1', payload: { buttons: [], streamType: 'h264' } })
+      await settle(relay, client)
+      expect(await client.chrome('sess-1', 1)).toEqual({ buttons: [], streamType: 'h264' })
+    })
+  })
+
+  describe('setOrientation / setPosture', () => {
+    const chrome = (bodyRotation: number) => ({ type: 'session:chrome', sessionId: 'sess-1', payload: { buttons: [], streamType: 'h264', bodyRotation } })
+
+    it('sends nothing when already there, and otherwise waits for the chrome that names the target', async () => {
+      relay.send(chrome(90))
+      await settle(relay, client)
+      await client.setOrientation('sess-1', 'landscape', 500)
+      expect(relay.sentMessages().some((m) => m['type'] === 'input:rotate')).toBe(false)
+      const turning = client.setOrientation('sess-1', 'portrait', 1000)
+      await waitForMessage(relay, 'input:rotate')
+      relay.send(chrome(90))
+      relay.send(chrome(0))
+      await turning
+    })
+
+    it('waits past an empty posture list, and refuses a device with none as one that lacks them', async () => {
+      relay.send({ type: 'device:postures', sessionId: 'sess-1', payload: { postures: [], currentId: null } })
+      await settle(relay, client)
+      await expect(client.setPosture('sess-1', 'folded', 100)).rejects.toBeInstanceOf(DeviceLacksError)
+      const folding = client.setPosture('sess-1', 'folded', 1000)
+      // A second empty list while it waits must not end the wait either.
+      relay.send({ type: 'device:postures', sessionId: 'sess-1', payload: { postures: [], currentId: null } })
+      await settle(relay, client)
+      relay.send({ type: 'device:postures', sessionId: 'sess-1', payload: { postures: [{ id: '1', label: 'Folded' }, { id: '2', label: 'Unfolded' }], currentId: '2' } })
+      const sent = await waitForMessage(relay, 'input:posture')
+      expect(sent).toMatchObject({ payload: { postureId: '1' } })
+      relay.send({ type: 'device:postures', sessionId: 'sess-1', payload: { postures: [{ id: '1', label: 'Folded' }, { id: '2', label: 'Unfolded' }], currentId: '1' } })
+      await folding
+    })
+
+    it('sends nothing when the device is already in that posture', async () => {
+      relay.send({ type: 'device:postures', sessionId: 'sess-1', payload: { postures: [{ id: '1', label: 'Folded' }, { id: '2', label: 'Unfolded' }], currentId: '1' } })
+      await settle(relay, client)
+      await client.setPosture('sess-1', 'folded', 500)
+      expect(relay.sentMessages().some((m) => m['type'] === 'input:posture')).toBe(false)
+    })
+  })
+
   describe('pressButton', () => {
     it('sends the agent contract { name } — not { button }', async () => {
       await client.pressButton('sess-1', 'home')
@@ -844,6 +975,43 @@ describe('TapflowClient', () => {
       echoReply(relay, 'app:launch', { type: 'app:launch-error', sessionId: 'sess-1', message: 'Bundle ID not available' })
       await expect(client.launchApp('sess-1', 99)).rejects.toThrow('Bundle ID not available')
     })
+
+    // #1047. An older relay strips the options and an older agent ignores them, and both still answer done.
+    it('refuses a malformed applied as an environment failure', async () => {
+      echoReply(relay, 'app:launch', { type: 'app:launch-done', sessionId: 'sess-1', applied: { arguments: ['a'] } })
+      const err = await client.launchApp('sess-1', 42).catch((e: unknown) => e)
+      expect((err as Error).message).toMatch(/malformed list of applied options/)
+    })
+
+    it('sends options to a relay that carries them and accepts the applied keys', async () => {
+      echoReply(relay, 'agents:list', { type: 'agents:listed', sessions: [], features: ['launch-options'] })
+      echoReply(relay, 'app:launch', { type: 'app:launch-done', sessionId: 'sess-1', applied: { arguments: ['flag'], env: [] } })
+      const sent = waitForMessage(relay, 'app:launch')
+      await expect(client.launchApp('sess-1', 42, { arguments: { flag: true } })).resolves.toEqual({ arguments: ['flag'], env: [] })
+      expect(await sent).toMatchObject({ buildId: 42, arguments: { flag: true } })
+    })
+
+    it('refuses options before sending when the relay does not carry them', async () => {
+      echoReply(relay, 'agents:list', { type: 'agents:listed', sessions: [] })
+      const err = await client.launchApp('sess-1', 42, { arguments: { flag: true } }).catch((e: unknown) => e)
+      expect((err as Error).message).toMatch(/relay is too old/)
+      // run_flow reports it as an environment failure, as the CLI does.
+      expect(isEnvironmentStepFailure(err)).toBe(true)
+    })
+
+    it('counts an agent-outdated refusal as an environment failure', async () => {
+      echoReply(relay, 'agents:list', { type: 'agents:listed', sessions: [], features: ['launch-options'] })
+      echoReply(relay, 'app:launch', { type: 'app:launch-error', sessionId: 'sess-1', message: 'agent too old', reason: 'agent-outdated' })
+      const err = await client.launchApp('sess-1', 42, { arguments: { flag: true } }).catch((e: unknown) => e)
+      expect((err as Error).message).toMatch(/agent too old/)
+      expect(isEnvironmentStepFailure(err)).toBe(true)
+    })
+
+    it('fails a launch answered without the applied keys', async () => {
+      echoReply(relay, 'agents:list', { type: 'agents:listed', sessions: [], features: ['launch-options'] })
+      echoReply(relay, 'app:launch', { type: 'app:launch-done', sessionId: 'sess-1' })
+      await expect(client.launchApp('sess-1', 42, { arguments: { flag: true } })).rejects.toThrow(/without the launch arguments/)
+    })
   })
 
   describe('screenshot', () => {
@@ -1036,6 +1204,26 @@ describe('TapflowClient', () => {
         // all three builds returned (not just the first page)
         expect(apps[0].builds.map((b) => b.id)).toEqual([7, 8, 9])
         expect(apps[0].builds[0].createdAt).toBe('2026-07-01')
+      } finally {
+        globalThis.fetch = origFetch
+      }
+    })
+
+    // An agent writing a flow for an Android build needs that build's ID, not the app's iOS one (#1086).
+    it('gives each build its own bundle ID, and the app its ID per platform', async () => {
+      const origFetch = globalThis.fetch
+      globalThis.fetch = async (url: RequestInfo | URL) => {
+        const u = new URL(String(url))
+        if (u.pathname.endsWith('/apps')) {
+          return new Response(JSON.stringify({ items: [{ id: 1, name: 'Kupp', bundle_id_key: 'no.vg.lab.kupp', bundle_ids: { ios: 'no.vg.lab.kupp', android: 'com.vgkupp' }, platform: 'both' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+        }
+        const items = [{ id: 3, app_id: 1, version_name: '1.0', build_number: '1', platform: 'android', bundle_id: 'com.vgkupp', status_label: null, uploaded_at: '2026-10-30' }]
+        return new Response(JSON.stringify({ items, total: 1 }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      try {
+        const [app] = await client.listBuilds()
+        expect(app!.bundleIds).toEqual({ ios: 'no.vg.lab.kupp', android: 'com.vgkupp' })
+        expect(app!.builds[0]!.bundleId).toBe('com.vgkupp')
       } finally {
         globalThis.fetch = origFetch
       }

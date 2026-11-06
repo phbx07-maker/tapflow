@@ -1,6 +1,6 @@
 {
   "name": "@tapflowio/protocol",
-  "version": "0.27.1",
+  "version": "0.32.0",
   "description": "Wire protocol contract for tapflow — the WebSocket message types exchanged between browser, relay, and device agents",
   "keywords": [
     "tapflow",
@@ -35,6 +35,27 @@
       "tsx": "./src/validate/index.ts",
       "import": "./dist/validate/index.js",
       "default": "./dist/validate/index.js"
+    },
+    "./launch": {
+      "types": "./dist/launch/index.d.ts",
+      "source": "./src/launch/index.ts",
+      "tsx": "./src/launch/index.ts",
+      "import": "./dist/launch/index.js",
+      "default": "./dist/launch/index.js"
+    },
+    "./buttons": {
+      "types": "./dist/buttons/index.d.ts",
+      "source": "./src/buttons/index.ts",
+      "tsx": "./src/buttons/index.ts",
+      "import": "./dist/buttons/index.js",
+      "default": "./dist/buttons/index.js"
+    },
+    "./screen": {
+      "types": "./dist/screen/index.d.ts",
+      "source": "./src/screen/index.ts",
+      "tsx": "./src/screen/index.ts",
+      "import": "./dist/screen/index.js",
+      "default": "./dist/screen/index.js"
     }
   },
   "files": [
@@ -55,10 +76,10 @@
     "lint": "eslint src"
   },
   "dependencies": {
-    "zod": "^4.6.5"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "typescript": "^5.0.0",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   }
 }

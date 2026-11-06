@@ -1,5 +1,186 @@
 # tapflow
 
+## 0.32.0
+
+### Patch Changes
+
+- Updated dependencies [38f0dc5]
+- Updated dependencies [355376b]
+- Updated dependencies [9c12778]
+- Updated dependencies [78a6545]
+- Updated dependencies [ce25ceb]
+- Updated dependencies [b8f7ddb]
+- Updated dependencies [f967adf]
+- Updated dependencies [66fa54f]
+- Updated dependencies [6065c82]
+  - @tapflowio/relay@0.32.0
+  - @tapflowio/agent-core@0.32.0
+  - @tapflowio/ios-agent@0.32.0
+  - @tapflowio/android-agent@0.32.0
+  - @tapflowio/flow-runner@0.32.0
+
+## 0.31.0
+
+### Patch Changes
+
+- Updated dependencies [fc96414]
+- Updated dependencies [3f53fb4]
+- Updated dependencies [1e57d34]
+- Updated dependencies [f711ddf]
+- Updated dependencies [fb9850c]
+- Updated dependencies [b52e7c7]
+- Updated dependencies [c859f83]
+- Updated dependencies [6cd0f97]
+- Updated dependencies [990b959]
+- Updated dependencies [d02f08a]
+  - @tapflowio/relay@0.31.0
+  - @tapflowio/android-agent@0.31.0
+  - @tapflowio/ios-agent@0.31.0
+  - @tapflowio/agent-core@0.31.0
+  - @tapflowio/flow-runner@0.31.0
+
+## 0.30.0
+
+### Patch Changes
+
+- Updated dependencies [16c78be]
+- Updated dependencies [724835d]
+- Updated dependencies [d5432ce]
+  - @tapflowio/agent-core@0.30.0
+  - @tapflowio/ios-agent@0.30.0
+  - @tapflowio/android-agent@0.30.0
+  - @tapflowio/flow-runner@0.30.0
+  - @tapflowio/relay@0.30.0
+
+## 0.29.0
+
+### Minor Changes
+
+- 34287be: A run decides which flows apply before it touches a device. `isEligible` in flow-runner is the one place that decides, for `tapflow flow run` and MCP's `run_flow` alike. With a build, a flow whose `appId` differs from the build's bundle id is skipped and the line names both ids; until now `appId` was read only by `clearState`, so a flow for another app ran and failed on its first selector, which read as a regression. A flow can carry `tags`, and `flow run --include-tags` / `--exclude-tags` pick by them (include is any of, exclude wins). A skipped flow is not a failure, but a run where none ran exits 2 before choosing a device, so a CI job that tested nothing does not pass. The build's bundle id is read from `GET /api/v1/builds/:id`; only a 404 is an error, and a token without `builds:write`, no token or no answer leaves the app check out with one line. The run record keeps a skipped flow and why (`skipReason`), the runs page and `list_runs` count them, and JUnit lists them as `<skipped>`. The relay migrates `flow_run_flows` to allow it. A new CLI on an older relay warns once that skipped flows are not recorded and records the rest.
+- 00b8d3f: `tapflow flow run --parallel N` shares a run's flows across up to N devices (1–16) the relay chooses. Each device is leased (`device:lease`): the relay picks a device automation left up, or boots one, and resets it with the run's reset (unless `--no-reset`); the run installs the build on it and the device takes flows off one queue until none are left. Every device is held under the run's one client id, so the relay sees one run. `--platform ios|android` names the platform of a run without `--build`; with one, the relay reads the build's. `--parallel` cannot be combined with `--device` or `--session`, and a relay that cannot lease is told apart before anything waits.
+
+  A device that cannot boot or install, or whose flow fails outside the app, leaves the run and is excluded from the run's later leases; its flow is not replayed, and the other devices go on. Flows no device ran end the run with exit code 2, as a relay with no device of the platform does. Output lines are prefixed with the device's name, each flow is recorded with the device it ran on, and each device cuts its own videos.
+
+  `@tapflowio/flow-runner` adds `toJUnitXmlSuites`, which writes a `<testsuite>` per device, skipped flows in a `tapflow-flows (skipped)` suite and flows no device ran as `<error>` cases in a `tapflow-flows (not run)` suite, so a CI report does not read them as green; `toJUnitXml`'s output is unchanged. It also adds `leasedSessionOf(error)`, the session a lease had been given before its join or boot failed, so a caller sharing devices can keep that one out of later leases.
+
+- c9f1ff8: The relay caps how many devices automation keeps running on each Mac (`TAPFLOW_MAX_AUTOMATED_DEVICES`, default half the Mac's memory in GB, 1–8; an Android emulator counts as two). Each session remembers who cold-booted its device (`lastBoot`), past the holder leaving. An automated cold boot past the cap shuts down the longest-running idle device automation started, once the gate lets the boot through; with none idle it is refused with the new `BootRefusalReason` `host-at-capacity`, which flow-runner and MCP wait out. An automated boot refused for `host-memory-critical` also shuts down one idle automation device, one at a time per Mac. An automation client that joined a device during a person's idle countdown restarts the countdown when it leaves.
+- 1e41b29: The relay boots one device at a time per Mac. A boot holds the Mac's slot from the moment it is let through until the device has settled — its CPU flat across three reports, or a cap — because the boot is what slows the other sessions on that Mac. An automated boot (flow runner, MCP) that finds the slot taken is answered with `device:boot-error` carrying `reason: 'host-booting'`. A person's boot is never refused: it waits in the Mac's one reservation, ahead of any automated retry, for at most 60 s. While a boot holds the slot, the `session:start` CPU check is paused for that Mac. `tapflow flow run` waits out a refusal with backoff, letting go of the session while it waits, for up to `--admission-timeout` (600 s). flow-runner exports `retryAdmission`, `admissionRefusalOf` and `AdmissionRefusedError`; MCP's `boot_device` says the Mac is busy and to call it again.
+- 64a7bc0: The boot gate refuses new devices on a Mac whose kernel reports critical memory pressure. Agents report `kern.memorystatus_vm_pressure_level` as `agent:resources.resources.memoryPressure` (`normal`, `warn`, `critical`; macOS only, absent elsewhere). While an agent on a Mac reports `critical`, the relay refuses automated cold boots there with `device:boot-error` `reason: 'host-memory-critical'`, and holds a person's cold boot in the reservation as it does behind another boot; the reading lapses 15 s after the last report that said so. `device:boot-waiting` carries an optional `reason` and is sent again when the wait's reason changes. flow-runner and MCP treat any `reason` on a refused boot as a busy Mac, including one they do not know (`AdmissionReason`, `'unrecognised-refusal'`), so a newer relay's reason is waited out instead of failing the run.
+- c031327: A run's record can hold several devices. `POST /api/v1/runs/:id/device` takes the reporting device's `sessionId`, `deviceId` and `deviceName` and keeps one entry per session in `deviceReset.devices`, merged inside the write so devices reporting at once do not overwrite each other; the fields beside it stay the first device's. A new `POST /api/v1/runs/:id/flows/:idx/start` says which device a flow started on, so the run page shows each running flow on its device instead of guessing the first unreported one; a run from a runner that does not send it is shown as before. `GET /api/v1/runs/:id` adds `watchSessionIds`, every session the runner holds.
+
+  `tapflow flow run` sends both. The run page lists the devices of a run on several, each with its reset, the flow it is on and its own watch link, and the runs list says how many devices a run shared.
+
+- d310508: `tapflow flow run` resets the device before its flows, and `--no-reset` turns that off. `device:boot` takes `runReset: { uninstall, clear }` (app ids), which a relay drops rather than refusing the boot when it is malformed; the agent carries it out after the device is up and before `device:ready`, and reports `runReset: { done, failed }` there as `RunResetItem`s. iOS uninstalls the apps the run will install, clears the files of the rest, waits for `simctl bootstatus` on a cold boot, then resets the keychain, `simctl privacy` grants, pasteboard and simulated location; Android `pm clear`s every named app and clears the clipboard over gRPC. `agent-core` adds `runResetSteps`, `resetApps` and `RESETTABLE_APP_ID`, which keeps an id that is not an app id away from `adb shell`. `RelayClient.bootDevice` now returns what the ready said (`BootOutcome`). Run records gain `device_reset_json` (migration 019), written as `requested` at creation and filled from `POST /api/v1/runs/:id/device` right after the boot; the run page shows it.
+- d4055b4: A run can choose which background services an iOS simulator boots with. `device:boot.payload.serviceTier` (`{ name: 'stock' | 'lean' | 'slim', keep }`) asks for a tier; the iOS agent writes exactly that tier's launchd overrides before the boot — reverting the previous one first, so a device a run left slim comes back to a person on exactly the default tier — and restarts a running device that is on another tier. A boot that asks for none gets `agent.lean`'s tier, as before. Each device reports its current tier on register and on `device:ready`, and the relay counts a restart onto another tier as a cold boot for the per-Mac boot gate. `tapflow flow run --service-tier slim --keep push,photos` asks for it; flow-runner exports `parseServiceTier` and `SERVICE_FEATURES`; agent-core exports `sameServiceTier`. `LeanStore.apply` is now private: change a device's tier through `setTier`.
+
+### Patch Changes
+
+- 0e18ee1: Follow-ups to service tiers. **The feature list is renamed from `allow` to `keep`** (`serviceTier.keep`, `tapflow flow run --keep push,photos`) before any release carried it: "allow push" read as granting the app a permission. `--service-tier stock --keep ...` is refused, since stock switches nothing off. The run record keeps the tier a run asked for (`serviceTier`, migration 018), and the run page shows it. The dashboard marks a running device a run left slim (**Most services off**) and says in the info card that a restart turns its services back on. `tapflow doctor` counts devices by tier (`on (2 devices: 1 lean, 1 slim now)`). And a simulator whose override marker cannot be read is put back on its plist defaults for every label a tier can touch, instead of having its current overrides recorded as the originals and left off for good: `LeanStore` takes the managed labels as its second constructor argument (`MANAGED_LABELS`).
+- Updated dependencies [259f8c7]
+- Updated dependencies [7830e81]
+- Updated dependencies [1445649]
+- Updated dependencies [fe644c9]
+- Updated dependencies [c5acd02]
+- Updated dependencies [34287be]
+- Updated dependencies [00b8d3f]
+- Updated dependencies [c9f1ff8]
+- Updated dependencies [1e41b29]
+- Updated dependencies [64a7bc0]
+- Updated dependencies [17aa45f]
+- Updated dependencies [0d4a09c]
+- Updated dependencies [5d774ab]
+- Updated dependencies [26f0c11]
+- Updated dependencies [c031327]
+- Updated dependencies [d310508]
+- Updated dependencies [0e18ee1]
+- Updated dependencies [d4055b4]
+- Updated dependencies [486b1d3]
+  - @tapflowio/android-agent@0.29.0
+  - @tapflowio/relay@0.29.0
+  - @tapflowio/ios-agent@0.29.0
+  - @tapflowio/flow-runner@0.29.0
+  - @tapflowio/agent-core@0.29.0
+
+## 0.28.1
+
+### Patch Changes
+
+- Updated dependencies [5f7c3c8]
+- Updated dependencies [03376b0]
+- Updated dependencies [ded265b]
+- Updated dependencies [841397a]
+- Updated dependencies [41c45c4]
+- Updated dependencies [9548211]
+- Updated dependencies [d3c30f7]
+- Updated dependencies [97f50f0]
+- Updated dependencies [3b5c4df]
+- Updated dependencies [a38fe51]
+  - @tapflowio/relay@0.28.1
+  - @tapflowio/android-agent@0.28.1
+  - @tapflowio/ios-agent@0.28.1
+  - @tapflowio/agent-core@0.28.1
+  - @tapflowio/flow-runner@0.28.1
+
+## 0.28.0
+
+### Minor Changes
+
+- 708fb82: `tapflow flow run` records each run on the relay (`/api/v1/runs`) when it has a token: flows, steps, failure screenshots, device, build and CI context (provider, branch, commit, link to the CI run). Recording never changes the result or exit code; `--no-record` turns it off. A cancelled run leaves its session and exits 130 (SIGINT) or 143 (SIGTERM). `RelayClient.clientId` is now readable, so a run record can name its runner.
+- 1f4ace9: A recorded `tapflow flow run` now sends each flow's video to the relay beside the run record, cut from the device stream the runner already receives; a run's page on the dashboard plays it. Video never changes a run's result: it has its own queue, a refused or slow video call prints one line and the record carries on, and at the end of a run the record is sent first. The runner asks iOS agents for H.264 while recording. flow-runner exports `VideoTap`, `RelayClient.setStreamListener`, a `bootDevice` option `acceptH264`, and an engine option `onStep`.
+- 56f42c4: `tapflow token set` stores the token the MCP server and `tapflow flow run` read from `~/.config/tapflow/credentials.json`, from a hidden prompt or stdin, after checking it with the relay; it is stored for `--relay`, else `TAPFLOW_RELAY_URL`, else `ws://localhost:4000` — the clients' own default. `tapflow token status` lists the relays with a stored token and whether each still works, without printing tokens. A refused token's message names the command. flow-runner exports `writeCredential` (atomic, other relays kept, symlinked or foreign-owned files refused), `listCredentials`, `CredentialFileError` and `PAT_PATTERN`.
+- 9b10eb4: Dashboard: a watch page (`/automation/sessions/<id>`) shows, read-only, the device an AI client is driving; it is reached through the link below, and the QA session's device list says which AI client holds a device. `connect_device` returns `watchUrl`, and `tapflow flow run` prints it outside CI. The relay sends `watchUrl` only when it knows an address teammates can open (a tunnel or `relay.url`); otherwise the client builds the link from the relay address it dialled.
+- 70f73ea: Dashboard: a Flow Runs page (`/automation/runs`), listed in the sidebar once a run is recorded, lists `tapflow flow run`'s records, opening on CI runs, filterable by source, status, flow name and build; a run's page shows each flow's steps, failure message and screenshot, separates app failures from environment problems, and offers **Watch the device** while the run is in progress. The relay's `flow` filter now matches part of a name, ignoring the case of ASCII letters. `tapflow flow run` prints the run's page link when it ends, outside CI.
+- ce73d00: A recorded `tapflow flow run` now keeps the screen each passed flow ended on, as the evidence that it passed, and the dashboard's Flow Runs page shows it under the flow. The flow runner's engine takes `captureLastScreen` and returns `lastScreenshot`; it is off by default, so MCP's `run_flow` is unchanged.
+- e54cf56: A `tapOn` that matches nothing or several elements carries up to three suggested lines on its failed step (`StepResult.suggestions`), each verified to tap exactly one element on the screen it failed on. `tapflow flow run` prints them as `try:` lines and records them; the relay stores them whole (an over-long one is dropped, never cut) and the run page shows them with a copy button; `get_run` passes them to an agent. Not for `assertVisible`. An input field is suggested by its `id`, never its label.
+- a25002d: The MCP server and `tapflow flow run` read their token from `--token`, then `TAPFLOW_TOKEN`, then a credentials file (`~/.config/tapflow/credentials.json`, `XDG_CONFIG_HOME` or `TAPFLOW_TOKEN_FILE`) keyed by relay origin. A token the relay refuses is re-read from the file and retried once, and the MCP server reconnects with a rotated token on its next tool call, so replacing a token no longer means re-registering the server. The MCP server no longer requires a token to start: the relay decides, and a refused connection exits naming the relay and the fix. Every 401 says which relay refused which token and how to fix it. flow-runner exports `resolveToken`, `fetchWithToken`, `tokenRefusal` and `TokenSource`; `RelayClient` also takes a `TokenSource`.
+
+### Patch Changes
+
+- 63ec021: The published packages carry the license texts they need. `tapflow` includes `LICENSE`, which `files` already listed but which was missing from the package directory. `@tapflowio/android-agent` and `@tapflowio/ios-agent` add `LICENSE-APACHE-2.0` and a `NOTICE` for the Apache-2.0 code they ship: scrcpy-server and the Android Emulator's `emulator_controller.proto` in the Android agent, logic derived from baguette in the iOS agent.
+- 7f39641: `tapflow doctor` and `tapflow setup ios` find an Xcode that is not at `/Applications/Xcode.app`: the one `xcode-select -p` points into, then `/Applications/Xcode.app`, then the first `/Applications/Xcode*.app` with a `Contents/Developer`. A bundle named after its version, as `xcodes` installs it (`Xcode-27.0.0.app`), was reported as not installed, and `setup ios` tried to re-select `/Applications/Xcode.app`. On a Mac where no Xcode has been selected yet, `doctor` now says to select the one it found rather than running `xcodebuild`, which would raise the Command Line Tools install dialog. When the Xcode it found is already selected and still fails, it suggests accepting the licence and running first launch instead of selecting it again.
+- 9b68ce4: `session:start` takes `stream: false` from a client that does not read the device stream, and the relay then sends that holder no frames (video or audio); watchers are unaffected. The MCP server always joins this way, and the flow runner does when no stream listener is set before joining (`tapflow flow run` without video recording). An older relay drops the key and keeps sending.
+- e59056e: Each iOS simulator gets its own UI-tree runner, so reading one device no longer stops another device's runner. The runner picks a free port itself, announces it, and answers `/health` with a token the agent passed, so a runner left on a port by another agent is never read from. The built runner is rebuilt when its sources or Xcode change. `tapflow agent start` and `tapflow start` disconnect their agents on `SIGTERM` as they do on Ctrl+C, so no runner outlives it.
+- f0ef61f: `tapflow setup ios` no longer says Xcode can only be installed from the App Store. It still opens the App Store, and also names https://developer.apple.com/xcode/.
+- acaf4dc: A session's watchers get `watch:action`: what its holder did, built by the relay from the input and app commands it passed on (tap or swipe at the gesture's end, key with character keys unnamed, button on release, typing as a character count, launch, install, clear-state, open-url without the URL) and from the holder's optional `session:activity` label. flow-runner exports `activityLabel(step)`, a step's name with typed text, URLs and character keys left out, and `onStep` carries it on a step's start; `RelayClient.activity` sends it. `tapflow flow run` and the MCP server's `run_flow` send one per step. The watch page lists the last 100 and marks taps and swipes on the device.
+- Updated dependencies [1314039]
+- Updated dependencies [708fb82]
+- Updated dependencies [1f4ace9]
+- Updated dependencies [63ec021]
+- Updated dependencies [56f42c4]
+- Updated dependencies [9b10eb4]
+- Updated dependencies [bc20841]
+- Updated dependencies [c3887a3]
+- Updated dependencies [be7a7cd]
+- Updated dependencies [399a5ae]
+- Updated dependencies [81aebb6]
+- Updated dependencies [0a191c6]
+- Updated dependencies [d9ec399]
+- Updated dependencies [70f73ea]
+- Updated dependencies [6f9b9b4]
+- Updated dependencies [6f3b8a8]
+- Updated dependencies [ce73d00]
+- Updated dependencies [aba23d1]
+- Updated dependencies [9b68ce4]
+- Updated dependencies [03fa46f]
+- Updated dependencies [8e304d6]
+- Updated dependencies [e59056e]
+- Updated dependencies [0c32562]
+- Updated dependencies [e4b34fd]
+- Updated dependencies [ccdbe40]
+- Updated dependencies [b057ec2]
+- Updated dependencies [3c01784]
+- Updated dependencies [d17a75f]
+- Updated dependencies [0344864]
+- Updated dependencies [e54cf56]
+- Updated dependencies [0cb1d82]
+- Updated dependencies [a25002d]
+- Updated dependencies [acaf4dc]
+  - @tapflowio/android-agent@0.28.0
+  - @tapflowio/flow-runner@0.28.0
+  - @tapflowio/ios-agent@0.28.0
+  - @tapflowio/relay@0.28.0
+  - @tapflowio/agent-core@0.28.0
+
 ## 0.27.1
 
 ### Patch Changes

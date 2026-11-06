@@ -1,4 +1,5 @@
 import type { Config } from 'tailwindcss'
+import animate from 'tailwindcss-animate'
 
 const config: Config = {
   darkMode: ['class'],
@@ -40,6 +41,11 @@ const config: Config = {
           DEFAULT: 'hsl(var(--destructive))',
           foreground: 'hsl(var(--destructive-foreground))',
         },
+        warning: {
+          DEFAULT: 'hsl(var(--warning))',
+          foreground: 'hsl(var(--warning-foreground))',
+          border: 'hsl(var(--warning-border))',
+        },
         card: {
           DEFAULT: 'hsl(var(--card))',
           foreground: 'hsl(var(--card-foreground))',
@@ -64,7 +70,7 @@ const config: Config = {
         md: 'calc(var(--radius) - 2px)', /* 6px  — nav/form          */
         sm: 'calc(var(--radius) - 4px)', /* 4px  — tight inset       */
         pill: '100px',                   /* marketing CTA            */
-        'pill-sm': '64px',               /* tab ghost pill           */
+        'pill-sm': '64px',               /* unused                   */
       },
       boxShadow: {
         /* DESIGN.md elevation levels — stacked small offsets + inset hairline */
@@ -89,9 +95,16 @@ const config: Config = {
       },
       keyframes: {
         'screen-shimmer': { from: { backgroundPosition: '150% 0' }, to: { backgroundPosition: '-50% 0' } },
+        // Merge mode's bundle ID rows, like icons held on a phone's home screen. A fraction of a degree: a row is wide, and
+        // the ID on it is text to read.
+        'row-wiggle': {
+          '0%, 100%': { transform: 'translate3d(0, 0, 2px) rotate(0.2deg)' },
+          '50%': { transform: 'translate3d(0, 0, -2px) rotate(-0.2deg)' },
+        },
       },
       animation: {
         'screen-shimmer': 'screen-shimmer 1.6s linear infinite',
+        'row-wiggle': 'row-wiggle 0.3s ease-in-out infinite',
       },
       zIndex: {
         /* Layer tokens — use these instead of raw z-{n} for semantic stacking.
@@ -103,7 +116,9 @@ const config: Config = {
       },
     },
   },
-  plugins: [],
+  // The `animate-in` / `fade-*` / `zoom-*` / `slide-*` classes in components/ui (shadcn) are this plugin's.
+  // Without it they compiled to nothing and every overlay appeared and vanished with no motion.
+  plugins: [animate],
 }
 
 export default config

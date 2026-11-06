@@ -1,11 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import type {
-  BrowserToRelay, DeviceSummary, InputErrorReason, SessionStartFailure, SessionTerminatedReason,
+  AdmissionRefusal, BootRefusalReason, BrowserToRelay, ChromePayload, PosturesPayload, LaunchApplied, LaunchOptions, RunResetRequest, ServiceTier, DeviceSummary, InputErrorReason, SessionStartFailure, SessionTerminatedReason,
 } from '@tapflowio/protocol'
 import { WebSocket } from 'ws'
 import type { UIElement } from '@tapflowio/agent-core'
 import { PlatformError } from '@tapflowio/agent-core'
-import { TransientQueryError } from './errors.js'
+import { TransientQueryError, markEnvironmentFailure } from './errors.js'
+import type { PinchFingers } from './engine.js'
+import { chromeOrientation, interfaceTurnOf, type InterfaceTurn } from '@tapflowio/protocol/screen'
+import { DeviceLacksError } from './errors.js'
 import { authHeader, fetchWithToken, fixedToken, tokenRefusal, type TokenSource } from './credentials.js'
 
 // Carries the HTTP status so ui-tree queries can tell a transient failure (retry) from a permanent one.
@@ -31,6 +34,7 @@ function isUIElement(value: unknown): value is UIElement {
   if (typeof record.role !== 'string' || !UI_ROLES.has(record.role) || typeof record.label !== 'string' || typeof record.enabled !== 'boolean') return false
   if (record.identifier !== undefined && typeof record.identifier !== 'string') return false
   if (record.rawRole !== undefined && typeof record.rawRole !== 'string') return false
+  if (record.placeholder !== undefined && typeof record.placeholder !== 'string') return false
   const x = rect.x
   const y = rect.y
   const width = rect.width
@@ -249,6 +253,75 @@ export class SessionJoinError extends PlatformError {
   }
 }
 
+/** Runtime mirror of `BootRefusalReason`, for the reason given on `SESSION_START_FAILURES`. */
+const BOOT_REFUSALS: Record<BootRefusalReason, true> = {
+  'host-booting': true,
+  'host-memory-critical': true,
+  'host-at-capacity': true,
+}
+
+/**
+ * A refusal this client knows by name, or `unrecognised-refusal` for one a newer relay added. Only the relay's
+ * admission gate puts a `reason` on a refused boot, and it refuses only a Mac that is busy, so a reason this build
+ * has never heard of is waited out like the others rather than failing the run as broken. `all-held` is a lease's:
+ * every fitting device is in use, which also passes.
+ */
+export type AdmissionReason = AdmissionRefusal | 'all-held' | 'unrecognised-refusal'
+
+/**
+ * A boot the relay refused before it reached an agent, because another boot on the same Mac has not settled
+ * (`relay/src/admission/`). The Mac is busy, not broken, and the refusal says nothing about this session — so
+ * the class is the cause and no session note is added. `retryAdmission` waits these out.
+ */
+export class AdmissionRefusedError extends PlatformError {
+  constructor(message: string, readonly reason: AdmissionReason, options?: ErrorOptions) {
+    super(message, options)
+  }
+}
+
+/**
+ * A lease the relay cannot serve however long this client waits: no device of the platform (`no-device`), or no
+ * platform it could read (`bad-request`). A lease refused for a busy Mac throws `AdmissionRefusedError` instead.
+ */
+export class LeaseRefusedError extends PlatformError {
+  constructor(message: string, readonly reason: 'no-device' | 'bad-request' | 'unrecognised', options?: ErrorOptions) {
+    super(message, options)
+  }
+}
+
+/** The session a failed lease had been given, by the error it failed with. A WeakMap, so the error keeps its own type. */
+const leasedSessions = new WeakMap<object, string>()
+
+/**
+ * The session a lease was given before its join or boot failed, which `lease()` has already left. A caller sharing
+ * devices across workers needs it to keep that device out of its later leases; the error alone does not say which
+ * device it was. `undefined` for any other error, including a lease refused before a device was chosen.
+ */
+export function leasedSessionOf(e: unknown): string | undefined {
+  return typeof e === 'object' && e !== null ? leasedSessions.get(e) : undefined
+}
+
+/** What the relay chose for a lease, and what the boot it sent said. */
+export interface Lease {
+  sessionId: string
+  deviceId: string
+  deviceName: string
+  platform: 'ios' | 'android'
+  /** `pool`: a device automation had left up. `boot`: one started for this lease. */
+  source: 'pool' | 'boot'
+  watchUrl: string
+  boot: BootOutcome
+}
+
+export interface LeaseRequest {
+  platform?: 'ios' | 'android'
+  buildId?: number
+  acceptH264?: boolean
+  serviceTier?: ServiceTier
+  runReset?: RunResetRequest
+  exclude?: string[]
+}
+
 // Protocol owns the wire shape. The name stays `DeviceInfo` because it is exported from this
 // package's public entry and `@tapflowio/cli` imports it — renaming would be a breaking change.
 export type { DeviceSummary as DeviceInfo } from '@tapflowio/protocol'
@@ -291,6 +364,29 @@ type RelayMsg = Record<string, unknown>
  * Deliberately not used for the app commands, whose correlator is required: lending them this fallback
  * would restore the ambiguity that work removed. See protocol/AGENTS.md.
  */
+/**
+ * What a boot's `device:ready` said about the device. Each field absent when the agent did not say: `cold` from an
+ * agent that predates it, `runReset` whenever the reset did not reach an agent that does it (an older relay drops the
+ * request, an older agent ignores it). Items are the agent's words, unchecked here; the relay checks what it records.
+ */
+export interface BootOutcome {
+  cold?: boolean
+  runReset?: { done: string[]; failed: string[] }
+}
+
+function readyOutcome(payload: unknown): BootOutcome {
+  if (typeof payload !== 'object' || payload === null) return {}
+  const { cold, runReset } = payload as Record<string, unknown>
+  const strings = (v: unknown): string[] | undefined => (Array.isArray(v) && v.every((i) => typeof i === 'string') ? v : undefined)
+  const report = typeof runReset === 'object' && runReset !== null ? runReset as Record<string, unknown> : undefined
+  const done = strings(report?.['done'])
+  const failed = strings(report?.['failed'])
+  return {
+    ...(typeof cold === 'boolean' ? { cold } : {}),
+    ...(done && failed ? { runReset: { done, failed } } : {}),
+  }
+}
+
 function correlatesWith(msg: RelayMsg, requestId: string): boolean {
   const id = msg['requestId']
   if (id === undefined) {
@@ -347,13 +443,25 @@ interface Waiter {
  * the one #549 is about, where a boot that is simply slow reports a failure that never happened — but a
  * host timeout below this number turns the diagnosis back into silence.
  */
-const BOOT_DEADLINE_MS = 180_000
+// 240 s, not the 180 s it was: this client's boot can carry a run reset, which runs before `device:ready` for up to
+// agent-core's `RUN_RESET_BUDGET_MS` after the slowest boot poll. `bootDeadlineOutlivesAgent.test.mjs` holds the sum.
+const BOOT_DEADLINE_MS = 240_000
 
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+
+function isPostures(v: unknown): v is PosturesPayload {
+  return typeof v === 'object' && v !== null && Array.isArray((v as PosturesPayload).postures)
+}
+
+/** A gesture this client has begun and not ended — what a leave closes on the device's behalf. */
+type OpenGesture = { kind: 'touch'; at: { x: number; y: number } } | { kind: 'pinch' }
 
 // Minimal relay client for the deterministic runner: WebSocket for session and
 // input control, REST for ui-tree and screenshots. Mirrors the message shapes
 // the dashboard and mcp-server already use.
+/** The relay's cap on a `session:activity` label; a longer one is dropped whole, so it is cut here first. */
+const ACTIVITY_MAX = 200
+
 export class RelayClient {
   private ws: WebSocket | null = null
   /**
@@ -368,19 +476,26 @@ export class RelayClient {
    *  Readable so a run record can name its runner (`POST /api/v1/runs`): the relay keeps a run live while a
    *  socket with this id is open. It goes to the relay only, which never serves it back — a local socket
    *  that learned it could claim this client's sessions. */
-  readonly clientId = randomUUID()
+  readonly clientId: string
   private waiters: Waiter[] = []
   /** Who is reading the stream this runner holds — the run's video (A4). None by default: frames are dropped. */
   private streamListener: StreamListener | null = null
+  /** Set by a join that asked the relay for no stream; a listener set after it would wait for frames that never come. */
+  private joinedWithoutStream = false
 
   /** Where the token comes from. A string is used as given; a `TokenSource` (`resolveToken`) is re-read on a 401. */
   private readonly tokens: TokenSource
 
+  /** `clientId`: share one between clients that hold devices for the same run, so the relay sees one holder — a run
+   *  stays open while any of their sockets does. Such clients must never join by id (`joinSession`): one owner may
+   *  re-join any session it holds, so a worker joining by id could take a sibling's device. They lease instead. */
   constructor(
     private readonly relayUrl: string,
     token: string | TokenSource,
+    opts: { clientId?: string } = {},
   ) {
     this.tokens = typeof token === 'string' ? fixedToken(token, relayUrl) : token
+    this.clientId = opts.clientId ?? randomUUID()
   }
 
   connect(): Promise<void> {
@@ -492,6 +607,13 @@ export class RelayClient {
    *  one per device per agent registration — slow enough that a run cannot outlive its usefulness, unlike
    *  a ledger keyed on request ids. A flow run holds one client for one run. */
   private readonly lifecycle = new Map<string, SessionLifecycle>()
+  /** The latest chrome the relay sent for each session — the device's buttons, which a `pressButton` is checked
+   *  against before a flow runs. Same lifetime as `lifecycle`. */
+  private readonly chromes = new Map<string, ChromePayload>()
+  /** The latest postures the relay sent for each session — what `setPosture` picks an id from. Same lifetime. */
+  private readonly postures = new Map<string, PosturesPayload>()
+  /** A gesture this client opened and has not ended, per session — what `leaveSession` closes before it goes. */
+  private readonly openGestures = new Map<string, OpenGesture>()
 
   private lifecycleOf(sessionId: string): SessionLifecycle {
     let s = this.lifecycle.get(sessionId)
@@ -623,6 +745,14 @@ export class RelayClient {
           break
       }
     }
+    // Kept whether or not anything waits: the relay sends a session's chrome once, at join or boot, and the flow that
+    // needs it — a `pressButton` checked against the device — asks afterwards.
+    if (msg['type'] === 'session:chrome' && typeof msg['sessionId'] === 'string' && typeof msg['payload'] === 'object' && msg['payload'] !== null) {
+      this.chromes.set(msg['sessionId'], msg['payload'] as ChromePayload)
+    }
+    if (msg['type'] === 'device:postures' && typeof msg['sessionId'] === 'string' && isPostures(msg['payload'])) {
+      this.postures.set(msg['sessionId'], msg['payload'])
+    }
     if (msg['type'] === 'error' && typeof msg['sessionId'] !== 'string' && !this.addressSkewLogged) {
       // A relay older than L5d. The refusal matches no waiter, so the join times out with no reason — this is
       // the only trace. One flow run holds one client, so once is once.
@@ -684,6 +814,16 @@ export class RelayClient {
     this.send(msg)
   }
 
+  /**
+   * Tells the session's watchers what this client is about to do (A2) — a step's `activityLabel`, never anything
+   * typed. Fire and forget: unanswered by any relay, dropped by an older one, and never worth failing a run over.
+   */
+  activity(sessionId: string, label: string): void {
+    const cut = [...label.trim()].slice(0, ACTIVITY_MAX).join('')
+    if (!cut) return
+    try { this.send({ type: 'session:activity', sessionId, label: cut }) } catch { /* not connected: nothing to tell */ }
+  }
+
   async listDevices(): Promise<AgentSession[]> {
     this.sendFirstRequest({ type: 'agents:list' })
     const msg = await this.waitFor((m) => m['type'] === 'agents:listed', 5_000, 'agents:list')
@@ -692,9 +832,14 @@ export class RelayClient {
 
   /** @returns where a person can watch this run in the dashboard — see `watchUrlFor`. */
   async joinSession(sessionId: string): Promise<{ watchUrl: string }> {
-    this.sendFirstRequest({ type: 'session:start', sessionId, clientKind: 'flow-runner' })
-    const msg = await this.waitFor(
-      (m) =>
+    // No listener, no frames: a runner that is not recording discards every one, and the relay need not send them.
+    this.joinedWithoutStream = !this.streamListener
+    this.sendFirstRequest({ type: 'session:start', sessionId, clientKind: 'flow-runner', ...(this.streamListener ? {} : { stream: false }) })
+    return this.joinReply(sessionId, await this.waitFor(this.joinAnswers(sessionId), 5_000, 'session join', sessionId))
+  }
+
+  private joinAnswers(sessionId: string): (m: RelayMsg) => boolean {
+    return (m) =>
         (m['type'] === 'session:joined' && m['sessionId'] === sessionId) ||
         // No `=== undefined` escape — see the twin in `mcp-server`. `error` carries an address as of L5d, and
         // the escape *was* #512's first finding: with no such key the left half was always true, so any
@@ -703,11 +848,10 @@ export class RelayClient {
         // it was refused. Taken deliberately: there is no version handshake in this protocol, and the
         // alternative is a fallback, which is the ambiguity this work removes. Logged once per **client**,
         // not per session — a relay is per client, and the frame carries no session to key on anyway.
-        (m['type'] === 'error' && m['sessionId'] === sessionId),
-      5_000,
-      'session join',
-      sessionId,
-    )
+        (m['type'] === 'error' && m['sessionId'] === sessionId)
+  }
+
+  private joinReply(sessionId: string, msg: RelayMsg): { watchUrl: string } {
     if (msg['type'] !== 'error') return { watchUrl: this.watchUrlFor(sessionId, msg['watchUrl']) }
     // `reason` is what #506 added this field for: the dashboard was branching on the free prose, handled two
     // of the three wordings, and dropped `Session busy` silently. This client was still reading the prose.
@@ -733,6 +877,24 @@ export class RelayClient {
    * before it reaches the wire. Without this the request simply runs to its deadline (#514).
    */
   leaveSession(sessionId: string): void {
+    // A gesture still open would stay pressed on the device: nothing on the relay or the agent lifts a pointer its
+    // client left down, and a long press or a pinch is open for its whole length — a cancel lands inside one. Closed
+    // first, unanswered: the leave below settles whatever was waiting on it.
+    //
+    // **A touch is cancelled, then ended** (#1115). The cancel lifts it without completing it, so the app sees no tap
+    // and no long press; an agent that knows the cancel then has nothing for the end to complete. The end is for one
+    // that does not, or a relay that drops the cancel: it completes the gesture as before, which beats a pointer left
+    // down. No pairing is worse than today, so this needs no capability check. A pinch is only ended: its moves have
+    // already applied it, and the wire has no pinch cancel.
+    const open = this.openGestures.get(sessionId)
+    if (open) {
+      this.openGestures.delete(sessionId)
+      const requestId = randomUUID()
+      if (open.kind === 'touch') {
+        this.send({ type: 'input:touch:cancel', sessionId })
+        this.send({ type: 'input:touch:end', sessionId, requestId, payload: open.at })
+      } else this.send({ type: 'input:pinch:end', sessionId, requestId })
+    }
     this.send({ type: 'session:leave', sessionId })
     this.settleSessionWaiters(sessionId, (w) => new SessionLeftError(
       `${w.what} failed: this client left session ${sessionId} while the request was in flight. Whether it ` +
@@ -742,35 +904,138 @@ export class RelayClient {
 
   /**
    * Hands every frame of the held session, and its chrome and device info, to `listener` — or stops, with null.
-   * The relay forwards the stream to the holder whether anyone reads it or not.
+   * **Set it before `joinSession`**: a join with no listener asks the relay for no frames (`stream: false`), so a
+   * listener set after that receives the chrome and device info but no frame.
    */
   setStreamListener(listener: StreamListener | null): void {
+    if (listener && this.joinedWithoutStream) {
+      throw new Error('setStreamListener after joining without a listener: the relay was asked for no stream, so set the listener before joinSession')
+    }
     this.streamListener = listener
   }
 
   /**
    * `acceptH264` asks an iOS agent for H.264 rather than JPEG, as a dashboard that can decode it does. The video
    * (A4) needs it: JPEG is several times the size and cannot be kept. The agent still decides, and may send JPEG.
+   * `serviceTier` asks for the services the device boots with; absent, it gets the agent's own setting.
    */
-  async bootDevice(sessionId: string, deviceId: string, opts: { acceptH264?: boolean } = {}): Promise<void> {
+  async bootDevice(sessionId: string, deviceId: string, opts: { acceptH264?: boolean; serviceTier?: ServiceTier; runReset?: RunResetRequest } = {}): Promise<BootOutcome> {
     const requestId = randomUUID()
-    this.send({ type: 'device:boot', sessionId, requestId, payload: { deviceId, ...(opts.acceptH264 ? { acceptH264: true } : {}) } })
-    const msg = await this.waitFor(
-      (m) => (m['type'] === 'device:ready' || m['type'] === 'device:boot-error') && m['sessionId'] === sessionId && correlatesWith(m, requestId),
-      BOOT_DEADLINE_MS,
-      'device boot',
-      sessionId,
-    )
+    this.send({ type: 'device:boot', sessionId, requestId, payload: { deviceId, ...(opts.acceptH264 ? { acceptH264: true } : {}), ...(opts.serviceTier ? { serviceTier: opts.serviceTier } : {}), ...(opts.runReset ? { runReset: opts.runReset } : {}) } })
+    return this.bootReply(sessionId, await this.waitFor(this.bootAnswers(sessionId, requestId), BOOT_DEADLINE_MS, 'device boot', sessionId))
+  }
+
+  private bootAnswers(sessionId: string, requestId: string): (m: RelayMsg) => boolean {
+    return (m) => (m['type'] === 'device:ready' || m['type'] === 'device:boot-error') && m['sessionId'] === sessionId && correlatesWith(m, requestId)
+  }
+
+  private bootReply(sessionId: string, msg: RelayMsg): BootOutcome {
     // A stranded boot arrives here as the relay's correlated `device:boot-error` (#885), after the
     // `session:rebound` that set `needsReboot` — so `failed()` carries the rebound cause and the
     // driver reads it as environmental. Against an older relay nothing answers it and the deadline
     // runs, which is slow rather than wrong.
-    if (msg['type'] === 'device:boot-error') throw this.failed(sessionId, (msg['message'] as string) ?? 'boot failed')
+    if (msg['type'] === 'device:boot-error') {
+      const reason = msg['reason']
+      if (typeof reason === 'string') {
+        const known = Object.hasOwn(BOOT_REFUSALS, reason) ? reason as BootRefusalReason : 'unrecognised-refusal'
+        throw new AdmissionRefusedError(`boot refused (${reason}): ${(msg['message'] as string) ?? 'no detail'}`, known)
+      }
+      throw this.failed(sessionId, (msg['message'] as string) ?? 'boot failed')
+    }
     // The one thing that clears `needsReboot`, because it is the one thing that answers it: a rebound session
     // is missing the agent-side binding a boot creates. Clearing it anywhere else would let the note go quiet
     // while the condition it describes is still true.
     const s = this.lifecycle.get(sessionId)
     if (s) s.needsReboot = false
+    return readyOutcome(msg['payload'])
+  }
+
+  /** Whether the relay serves `device:lease`. An older one drops the message without a word, so ask first. */
+  async canLease(): Promise<boolean> {
+    return (await this.relayFeatures()).includes('device-lease')
+  }
+
+  /** What the relay says it understands beyond the base protocol. An older relay omits the list. */
+  private async relayFeatures(): Promise<string[]> {
+    this.sendFirstRequest({ type: 'agents:list' })
+    const msg = await this.waitFor((m) => m['type'] === 'agents:listed', 5_000, 'agents:list')
+    const features = msg['features']
+    return Array.isArray(features) ? features.filter((f): f is string => typeof f === 'string') : []
+  }
+
+  /**
+   * Ask the relay for a device of a platform (or a build's): it chooses one, makes this client its holder and boots
+   * it. Resolves once the boot is ready. A busy Mac or every device in use throws `AdmissionRefusedError`, which
+   * `retryAdmission` waits out; a lease that can never be served throws `LeaseRefusedError`. A join or boot failure
+   * after the device was chosen throws as `joinSession` and `bootDevice` would, after leaving the session.
+   *
+   * The join's and the boot's waiters are armed **inside** the predicate that sees `device:leased`, not after the
+   * await. The relay sends the lease, the join and often the boot's refusal in one burst, and `ws` delivers frames of
+   * one read back to back, so a waiter registered by the continuation would miss them.
+   */
+  async lease(req: LeaseRequest): Promise<Lease> {
+    const requestId = randomUUID()
+    this.joinedWithoutStream = !this.streamListener
+    let joined: Promise<RelayMsg> | undefined
+    let booted: Promise<RelayMsg> | undefined
+    this.sendFirstRequest({
+      type: 'device:lease', requestId,
+      payload: {
+        ...(req.platform ? { platform: req.platform } : {}),
+        ...(req.buildId !== undefined ? { buildId: req.buildId } : {}),
+        ...(req.acceptH264 ? { acceptH264: true } : {}),
+        ...(req.serviceTier ? { serviceTier: req.serviceTier } : {}),
+        ...(req.runReset ? { runReset: req.runReset } : {}),
+        ...(req.exclude?.length ? { exclude: req.exclude } : {}),
+        ...(this.streamListener ? {} : { stream: false }),
+      },
+    })
+    const answer = await this.waitFor((m) => {
+      if (m['requestId'] !== requestId) return false
+      if (m['type'] === 'device:lease-refused') return true
+      if (m['type'] !== 'device:leased' || typeof m['sessionId'] !== 'string') return false
+      const sessionId = m['sessionId']
+      joined = this.waitFor(this.joinAnswers(sessionId), 5_000, 'session join', sessionId)
+      booted = this.waitFor(this.bootAnswers(sessionId, requestId), BOOT_DEADLINE_MS, 'device boot', sessionId)
+      // Settled by `settleSessionWaiters` when the join fails; nothing else reads it then.
+      booted.catch(() => {})
+      return true
+    }, 10_000, 'device lease')
+
+    if (answer['type'] === 'device:lease-refused') {
+      const reason = String(answer['reason'])
+      const message = `lease refused (${reason}): ${(answer['message'] as string) ?? 'no detail'}`
+      if (reason === 'no-device' || reason === 'bad-request') throw new LeaseRefusedError(message, reason)
+      if (answer['retryable'] === false) throw new LeaseRefusedError(message, 'unrecognised')
+      const known: AdmissionReason = Object.hasOwn(BOOT_REFUSALS, reason) || reason === 'agent-resources-exhausted' || reason === 'all-held'
+        ? reason as AdmissionReason : 'unrecognised-refusal'
+      throw new AdmissionRefusedError(message, known)
+    }
+    const sessionId = answer['sessionId'] as string
+    try {
+      let watchUrl: string
+      try {
+        watchUrl = this.joinReply(sessionId, await joined!).watchUrl
+      } catch (e) {
+        this.settleSessionWaiters(sessionId, () => e as Error)
+        throw e
+      }
+      return {
+        sessionId,
+        deviceId: answer['deviceId'] as string,
+        deviceName: answer['deviceName'] as string,
+        platform: answer['platform'] as 'ios' | 'android',
+        source: answer['source'] === 'pool' ? 'pool' : 'boot',
+        watchUrl,
+        boot: this.bootReply(sessionId, await booted!),
+      }
+    } catch (e) {
+      // The caller never learns this session's id, so it could not leave it; held, it would stay this run's until the
+      // run's last socket closed, and a retry would be handed another device. Not connected: the close let it go.
+      try { this.leaveSession(sessionId) } catch { /* not connected */ }
+      if (typeof e === 'object' && e !== null) leasedSessions.set(e, sessionId)
+      throw e
+    }
   }
 
   async installApp(sessionId: string, buildId: number): Promise<void> {
@@ -785,16 +1050,39 @@ export class RelayClient {
     if (msg['type'] === 'app:install-error') throw this.failed(sessionId, (msg['message'] as string) ?? 'install failed')
   }
 
-  async launchApp(sessionId: string, buildId: number): Promise<void> {
+  /** The names the agent applied, which can include the relay's per-app defaults; undefined from an older agent. */
+  async launchApp(sessionId: string, buildId: number, options?: LaunchOptions): Promise<LaunchApplied | undefined> {
+    // An older relay's validator strips both fields and the launch still answers done, so a flow that asked for
+    // arguments would pass having launched without them.
+    if (options && !(await this.relayFeatures()).includes('launch-options')) {
+      throw markEnvironmentFailure(this.failed(sessionId, 'This tapflow relay is too old to pass launch arguments — update the relay'))
+    }
     const requestId = randomUUID()
-    this.send({ type: 'app:launch', sessionId, requestId, buildId })
+    this.send({ type: 'app:launch', sessionId, requestId, buildId, ...options })
     const msg = await this.waitFor(
       (m) => (m['type'] === 'app:launch-done' || m['type'] === 'app:launch-error') && m['requestId'] === requestId,
       30_000,
       'app launch',
       sessionId,
     )
-    if (msg['type'] === 'app:launch-error') throw this.failed(sessionId, (msg['message'] as string) ?? 'launch failed')
+    if (msg['type'] === 'app:launch-error') {
+      const err = this.failed(sessionId, (msg['message'] as string) ?? 'launch failed')
+      // A version mismatch, not the app failing: exit 2, like the two checks around it.
+      throw msg['reason'] === 'agent-outdated' ? markEnvironmentFailure(err) : err
+    }
+    // The agent names the keys it applied. Sent with keys and answered without them means something on the way
+    // dropped them, which the feature check above cannot see past the relay.
+    if (options && msg['applied'] === undefined) {
+      throw markEnvironmentFailure(this.failed(sessionId, 'The device\'s tapflow agent launched the app without the launch arguments — update tapflow on that Mac'))
+    }
+    const applied = msg['applied']
+    if (applied === undefined) return undefined
+    // Read off an agent's reply, which nothing on the way validates; a malformed one would throw later, after the
+    // app is up, and be counted as the app failing.
+    if (!isLaunchApplied(applied)) {
+      throw markEnvironmentFailure(this.failed(sessionId, 'The device\'s tapflow agent answered the launch with a malformed list of applied options — update tapflow on that Mac'))
+    }
+    return applied
   }
 
   async clearState(sessionId: string, bundleId: string): Promise<void> {
@@ -832,8 +1120,11 @@ export class RelayClient {
     const interval = durationMs / STEPS
     const requestId = randomUUID()
     this.send({ type: 'input:touch:start', sessionId, payload: { x: from[0], y: from[1] } })
+    const gesture: OpenGesture = { kind: 'touch', at: { x: from[0], y: from[1] } }
+    this.openGestures.set(sessionId, gesture)
     for (let i = 1; i < STEPS; i++) {
       await delay(interval)
+      if (this.openGestures.get(sessionId) !== gesture) return this.leftMidGesture(sessionId, 'swipe')
       const t = i / STEPS
       this.send({
         type: 'input:touch:move',
@@ -842,8 +1133,10 @@ export class RelayClient {
       })
     }
     await delay(interval)
+    if (!this.closeGesture(sessionId, gesture)) return this.leftMidGesture(sessionId, 'swipe')
     this.send({ type: 'input:touch:end', sessionId, requestId, payload: { x: to[0], y: to[1] } })
-    await this.awaitInputAck(sessionId, requestId, 'swipe')
+    // A swipe that stays put is a hold to Android's adb path, which replays it after the end arrives — as a long press.
+    await this.awaitInputAck(sessionId, requestId, 'swipe', durationMs)
   }
 
   async typeText(sessionId: string, text: string): Promise<void> {
@@ -866,6 +1159,155 @@ export class RelayClient {
     const requestId = randomUUID()
     this.send({ type: 'input:key', sessionId, requestId, payload: { code, modifiers: 0 } })
     await this.awaitInputAck(sessionId, requestId, `pressKey ${code}`)
+  }
+
+  async pressButton(sessionId: string, name: string): Promise<void> {
+    const requestId = randomUUID()
+    this.send({ type: 'input:button', sessionId, requestId, payload: { name } })
+    await this.awaitInputAck(sessionId, requestId, `pressButton ${name}`)
+  }
+
+  /**
+   * A touch held still for `durationMs`. No move frames: a long press is recognised by the app's own timer, so a
+   * pointer that stays down is the whole gesture on every backend. The ack may come up to `durationMs` later than a
+   * tap's, because Android's adb path replays the hold after the end arrives.
+   */
+  async longPress(sessionId: string, x: number, y: number, durationMs: number): Promise<void> {
+    const payload = { x, y }
+    const requestId = randomUUID()
+    this.send({ type: 'input:touch:start', sessionId, payload })
+    const gesture: OpenGesture = { kind: 'touch', at: payload }
+    this.openGestures.set(sessionId, gesture)
+    await delay(durationMs)
+    if (!this.closeGesture(sessionId, gesture)) return this.leftMidGesture(sessionId, 'longPress')
+    this.send({ type: 'input:touch:end', sessionId, requestId, payload })
+    await this.awaitInputAck(sessionId, requestId, 'longPress', durationMs)
+  }
+
+  /**
+   * Two fingers from `start` to `end` over `durationMs`. Both agents inject each move the moment it arrives, so the
+   * pace is set here: the moves are spread over the duration as `swipe`'s are, and sent at once a recogniser would
+   * read them as a jump. The last move is the end position — `input:pinch:end` carries none.
+   */
+  async pinch(sessionId: string, start: PinchFingers, end: PinchFingers, durationMs: number): Promise<void> {
+    const STEPS = 8
+    const interval = durationMs / STEPS
+    const at = (t: number) => ({
+      f0: { x: start[0][0] + (end[0][0] - start[0][0]) * t, y: start[0][1] + (end[0][1] - start[0][1]) * t },
+      f1: { x: start[1][0] + (end[1][0] - start[1][0]) * t, y: start[1][1] + (end[1][1] - start[1][1]) * t },
+    })
+    this.send({ type: 'input:pinch:start', sessionId, payload: at(0) })
+    const gesture: OpenGesture = { kind: 'pinch' }
+    this.openGestures.set(sessionId, gesture)
+    for (let i = 1; i <= STEPS; i++) {
+      await delay(interval)
+      if (this.openGestures.get(sessionId) !== gesture) return this.leftMidGesture(sessionId, 'pinch')
+      this.send({ type: 'input:pinch:move', sessionId, payload: at(i / STEPS) })
+    }
+    this.closeGesture(sessionId, gesture)
+    const requestId = randomUUID()
+    this.send({ type: 'input:pinch:end', sessionId, requestId })
+    await this.awaitInputAck(sessionId, requestId, 'pinch')
+  }
+
+  /** Whether `gesture` was still this session's open one, forgetting it if so. Compared by identity, not by session:
+   *  a gesture opened after a leave and a re-join must not be closed, or moved, by one the leave already ended. */
+  private closeGesture(sessionId: string, gesture: OpenGesture): boolean {
+    if (this.openGestures.get(sessionId) !== gesture) return false
+    this.openGestures.delete(sessionId)
+    return true
+  }
+
+  /**
+   * Turn the device to `orientation`, resolving once a chrome says it is held that way. Sends nothing when the latest
+   * chrome already does. Waits for **the chrome that names the target**, not the first one: an Android body coming
+   * upright sends two to four on the way (measured). The waiter is registered before the turn is sent, so a fast
+   * answer is not missed. Not the app's orientation — a portrait-locked app stays portrait, and that is right: the
+   * step turns the device, as the dashboard's Rotate does.
+   */
+  async setOrientation(sessionId: string, orientation: 'portrait' | 'landscape', timeoutMs: number): Promise<void> {
+    const chrome = await this.chrome(sessionId, timeoutMs)
+    if (!chrome) throw markEnvironmentFailure(this.failed(sessionId, `setOrientation: the device sent no chrome within ${timeoutMs / 1000}s, so which way it is held is unknown`))
+    const now = chromeOrientation(chrome)
+    if (now === undefined) {
+      const which = 'framePng' in chrome ? 'a multi-panel iOS device, whose turn includes its panel\'s own (#1116)' : 'an Android backend without a body turn (scrcpy)'
+      throw new DeviceLacksError(this.failed(sessionId, `setOrientation: this is ${which}, which does not report which way it is held, so a turn could not be confirmed`).message)
+    }
+    if (now === orientation) return
+    const turned = this.waitFor(
+      (m) => m['type'] === 'session:chrome' && m['sessionId'] === sessionId && typeof m['payload'] === 'object' && m['payload'] !== null
+        && chromeOrientation(m['payload'] as ChromePayload) === orientation,
+      timeoutMs, `turn to ${orientation}`, sessionId,
+    )
+    this.send({ type: 'input:rotate', sessionId, payload: { orientation } })
+    try {
+      await turned
+    } catch (e) {
+      if (e instanceof RequestTimeoutError) throw markEnvironmentFailure(this.failed(sessionId, `setOrientation: the device did not report ${orientation} within ${timeoutMs / 1000}s`))
+      throw e
+    }
+  }
+
+  /**
+   * Put the device in its most closed (`folded`) or most open (`unfolded`) posture, resolving once it reports that
+   * posture as current. **An empty list is not an answer**: iOS sends one before the device is ready and one in the
+   * middle of a fold (measured), so this waits for a list with postures in it, and only a deadline with none says the
+   * device does not fold. A list of other than two refuses: which end is "open" is then not certain (protocol
+   * `DevicePosture`; a rear-display posture would sort last).
+   */
+  async setPosture(sessionId: string, posture: 'folded' | 'unfolded', timeoutMs: number): Promise<void> {
+    let list = this.postures.get(sessionId)
+    if (!list || list.postures.length === 0) {
+      try {
+        const msg = await this.waitFor(
+          (m) => m['type'] === 'device:postures' && m['sessionId'] === sessionId && isPostures(m['payload']) && m['payload'].postures.length > 0,
+          timeoutMs, 'device postures', sessionId,
+        )
+        list = msg['payload'] as PosturesPayload
+      } catch (e) {
+        if (e instanceof RequestTimeoutError) {
+          throw new DeviceLacksError(this.failed(sessionId, `setPosture: this device reported no postures within ${timeoutMs / 1000}s — it does not fold`).message)
+        }
+        throw e
+      }
+    }
+    if (list.postures.length !== 2) {
+      throw markEnvironmentFailure(this.failed(sessionId, `setPosture: the device offers ${list.postures.length} postures, so which is ${posture} is not certain (expected two)`))
+    }
+    const target = (posture === 'folded' ? list.postures[0] : list.postures[1])!.id
+    if (list.currentId === target) return
+    const arrived = this.waitFor(
+      (m) => m['type'] === 'device:postures' && m['sessionId'] === sessionId && isPostures(m['payload']) && m['payload'].currentId === target,
+      timeoutMs, `posture ${posture}`, sessionId,
+    )
+    this.send({ type: 'input:posture', sessionId, payload: { postureId: target } })
+    try {
+      await arrived
+    } catch (e) {
+      if (e instanceof RequestTimeoutError) throw markEnvironmentFailure(this.failed(sessionId, `setPosture: the device did not report ${posture} within ${timeoutMs / 1000}s`))
+      throw e
+    }
+  }
+
+  /** A gesture `leaveSession` closed while its sender was still pacing it: the leave is why, and it says so. */
+  private leftMidGesture(sessionId: string, what: string): never {
+    throw new SessionLeftError(`${what} failed: this client left session ${sessionId} while the gesture was in progress — it was ended where it was`)
+  }
+
+  /**
+   * The session's chrome, or the next one to arrive within `timeoutMs`; `null` when none did. The relay sends it at
+   * join and boot, so by the time a flow starts it is normally here already.
+   */
+  async chrome(sessionId: string, timeoutMs: number): Promise<ChromePayload | null> {
+    const known = this.chromes.get(sessionId)
+    if (known) return known
+    try {
+      const msg = await this.waitFor((m) => m['type'] === 'session:chrome' && m['sessionId'] === sessionId, timeoutMs, 'device chrome', sessionId)
+      return msg['payload'] as ChromePayload
+    } catch (e) {
+      if (e instanceof RequestTimeoutError) return null
+      throw e
+    }
   }
 
   /**
@@ -893,13 +1335,13 @@ export class RelayClient {
    * the step fails — but "tap timed out" reads as *the tap did not happen*, which is the same false certainty
    * this change exists to remove with the sign flipped.
    */
-  private async awaitInputAck(sessionId: string, requestId: string, what: string): Promise<void> {
+  private async awaitInputAck(sessionId: string, requestId: string, what: string, extraMs = 0): Promise<void> {
     let msg: RelayMsg
     try {
       msg = await this.waitFor(
         (m) => (m['type'] === 'input:done' || m['type'] === 'input:error')
           && m['sessionId'] === sessionId && m['requestId'] === requestId,
-        INPUT_ACK_TIMEOUT_MS,
+        INPUT_ACK_TIMEOUT_MS + extraMs,
         what,
         sessionId,
       )
@@ -1023,12 +1465,18 @@ export class RelayClient {
    * - no record — unchanged: the status decides, as before.
    */
   async queryUITree(sessionId: string, signal?: AbortSignal): Promise<UIElement[]> {
+    return (await this.queryUITreeWithTurn(sessionId, signal)).elements
+  }
+
+  /** The tree with the app's interface turn beside it, when the agent sent one (`UiTreeResponse.interfaceTurn`). */
+  async queryUITreeWithTurn(sessionId: string, signal?: AbortSignal): Promise<{ elements: UIElement[]; interfaceTurn?: InterfaceTurn }> {
     try {
       const body = await this.getJson<unknown>(`/api/v1/sessions/${sessionId}/ui-tree`, 'ui-tree query', signal)
       if (typeof body !== 'object' || body === null || Array.isArray(body) || !('elements' in body) || !Array.isArray(body.elements) || !body.elements.every(isUIElement)) {
         throw new RelayHttpError('ui-tree query returned an invalid response shape', 200, undefined, true)
       }
-      return body.elements
+      const interfaceTurn = interfaceTurnOf((body as { interfaceTurn?: unknown }).interfaceTurn)
+      return interfaceTurn === undefined ? { elements: body.elements } : { elements: body.elements, interfaceTurn }
     } catch (e) {
       const s = this.lifecycle.get(sessionId)
       if (s && (s.terminated || s.needsReboot)) {
@@ -1070,4 +1518,9 @@ export class RelayClient {
     }
     return Buffer.from(await res.arrayBuffer())
   }
+}
+
+function isLaunchApplied(v: unknown): v is LaunchApplied {
+  const names = (x: unknown) => Array.isArray(x) && x.every((s) => typeof s === 'string')
+  return typeof v === 'object' && v !== null && names((v as Record<string, unknown>)['arguments']) && names((v as Record<string, unknown>)['env'])
 }

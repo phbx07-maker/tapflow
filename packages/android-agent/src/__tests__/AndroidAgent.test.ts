@@ -10,6 +10,7 @@ vi.mock('../AndroidTouchHelper', () => ({
     touchStart: vi.fn(),
     touchMove: vi.fn(),
     touchEnd: vi.fn(async () => 'delivered'),
+    touchCancel: vi.fn(),
     pinchStart: vi.fn(() => 'unsupported'),
     pinchMove: vi.fn(() => 'unsupported'),
     pinchEnd: vi.fn(() => 'unsupported'),
@@ -48,6 +49,7 @@ vi.mock('../scrcpy/ScrcpySession', () => ({
       touchDown: vi.fn(),
       touchMove: vi.fn(),
       touchUp: vi.fn(),
+      touchCancel: vi.fn(),
       pinchStart: vi.fn(),
       pinchMove: vi.fn(),
       pinchEnd: vi.fn(),
@@ -99,7 +101,7 @@ vi.mock('../emulator/EmulatorGrpcClient', () => ({
     // The divisor for injected touch pixels. `grpcDisplaySize` lets a test say the emulator and
     // the guest disagree, which is the whole foldable case.
     getDisplaySize: vi.fn(async () => grpcDisplaySize),
-    touchDown: vi.fn(), touchMove: vi.fn(), touchUp: vi.fn(),
+    touchDown: vi.fn(), touchMove: vi.fn(), touchUp: vi.fn(), touchCancel: vi.fn(),
     pinchStart: vi.fn(), pinchMove: vi.fn(), pinchEnd: vi.fn(),
     streamAudio: vi.fn(() => ({ frames: () => new ReadableStream({ start() {} }), cancel: vi.fn() })), // AudioStream shape: { frames, cancel }
     getClipboard: vi.fn(() => grpcClipboardError
@@ -169,6 +171,7 @@ interface TestState {
     pressButton: ReturnType<typeof vi.fn>
     touchMove: ReturnType<typeof vi.fn>
     touchEnd: ReturnType<typeof vi.fn>
+    touchCancel: ReturnType<typeof vi.fn>
     pinchEnd: ReturnType<typeof vi.fn>
   } | null
   videoWidth: number
@@ -188,6 +191,8 @@ interface TestState {
   deviceId: string
   /** The skin orientation the last frame reported. */
   skin: SkinRotation | null
+  /** The newest frame, recorded as it arrives — ahead of the reconcile that writes `skin`. */
+  latestFrame: { w: number; h: number; skin: SkinRotation | null } | null
   /** The grid injected touches land in; null falls back to the panel size. */
   touchRange: { width: number; height: number } | null
   posturing: boolean
@@ -215,6 +220,9 @@ interface AndroidAgentInternals {
   normaliseOnBoot(state: TestState, serial: string): Promise<void>
   uprightOnBoot(serial: string): Promise<void>
   watchScreen(state: TestState, serial: string, skin: SkinRotation): void
+  prepareBody(state: TestState, serial: string, upright: boolean): Promise<void>
+  sendChrome(state: TestState): void
+  reconcileSerial(state: TestState, serial: string, w: number, h: number, skin: SkinRotation | null): Promise<boolean>
 }
 const internals = (agent: AndroidAgent): AndroidAgentInternals =>
   agent as unknown as AndroidAgentInternals
@@ -233,6 +241,12 @@ function mockAdb(booted = false): AdbWrapper {
   vi.spyOn(adb, 'airplaneMode').mockResolvedValue(false)
   // Every boot reads the rotation lock (#910); an auto-rotating device is the one it leaves alone.
   vi.spyOn(adb, 'getUserRotation').mockResolvedValue({ mode: 'free' })
+  // An emulator's body, as the console reports it: upright, and a quarter clockwise per `emu rotate` (measured).
+  const body = { at: 0 as 0 | 90 | 180 | 270 }
+  ;(adb as unknown as { body: typeof body }).body = body
+  vi.spyOn(adb, 'readBodyRotation').mockImplementation(async () => body.at)
+  vi.spyOn(adb, 'rotateBodyClockwise').mockImplementation(async () => { body.at = ((body.at + 90) % 360) as 0 | 90 | 180 | 270 })
+  vi.spyOn(adb, 'freeRotation').mockResolvedValue(undefined)
   if (booted) adb.setSerial('avd:Pixel_8_API_34', 'emulator-5554')
   vi.spyOn(adb, 'listDevices').mockResolvedValue([{
     id: 'avd:Pixel_8_API_34',
@@ -341,6 +355,55 @@ describe('AndroidAgent', () => {
     })
   })
 
+  // The two memory reads run off the event loop now (they held it 4 ms in a built agent and ~200 ms under tsx,
+  // every 5 s), so a sample can land after the socket it was taken for closed.
+  describe('resource reports (agent:resources)', () => {
+    type Internals = {
+      resources: { getMemoryUsage: () => Promise<{ memUsedMB: number; memTotalMB: number }>; getMemoryPressure: () => Promise<undefined> }
+      reportResources: () => Promise<void>
+      sendOn: (ws: unknown, msg: { type: string }) => void
+    }
+    function holdSamples(agent: AndroidAgent) {
+      const internals = agent as unknown as Internals
+      const releases: Array<() => void> = []
+      internals.resources.getMemoryUsage = () => new Promise((r) => { releases.push(() => r({ memUsedMB: 1, memTotalMB: 2 })) })
+      internals.resources.getMemoryPressure = () => Promise.resolve(undefined)
+      const sendOn = vi.spyOn(internals, 'sendOn')
+      return { internals, releases, reports: () => sendOn.mock.calls.filter(([, msg]) => msg.type === 'agent:resources').length }
+    }
+
+    it('takes one sample at a time', async () => {
+      const agent = new AndroidAgent({}, mockAdb())
+      const { internals, releases, reports } = holdSamples(agent)
+      await agent.connect(`ws://localhost:${port}`) // its own report is the one in flight
+      await vi.waitFor(() => expect(releases).toHaveLength(1))
+      await internals.reportResources()
+      expect(releases).toHaveLength(1)
+      releases[0]()
+      await vi.waitFor(() => expect(reports()).toBe(1))
+      agent.disconnect()
+    })
+
+    it('sends nothing for a sample that lands after its socket closed, and sends one that lands while open', async () => {
+      const stale = new AndroidAgent({}, mockAdb())
+      const held = holdSamples(stale)
+      await stale.connect(`ws://localhost:${port}`)
+      await vi.waitFor(() => expect(held.releases).toHaveLength(1))
+      stale.disconnect()
+      held.releases[0]()
+      await new Promise((r) => setTimeout(r, 30))
+      expect(held.reports()).toBe(0)
+
+      const live = new AndroidAgent({}, mockAdb())
+      const open = holdSamples(live)
+      await live.connect(`ws://localhost:${port}`)
+      await vi.waitFor(() => expect(open.releases).toHaveLength(1))
+      open.releases[0]()
+      await vi.waitFor(() => expect(open.reports()).toBe(1))
+      live.disconnect()
+    })
+  })
+
   describe('device:boot flow', () => {
     it('sends device:booting then device:ready', async () => {
       const adb = mockAdb(false)
@@ -366,6 +429,221 @@ describe('AndroidAgent', () => {
 
       agent.disconnect()
       browser.close()
+    })
+
+    // The relay's boot gate charges a boot by this (L2 admission plan, S2): an emulator this boot
+    // launched costs the host 30-90 s of memory pressure, one adb already sees costs nothing. Full
+    // reset is covered with its own suite below, since it launches whatever adb said.
+    it.each([
+      { booted: false, cold: true },
+      { booted: true, cold: false },
+    ])('reports cold=$cold on device:ready when the emulator was booted=$booted', async ({ booted, cold }) => {
+      const agent = new AndroidAgent({}, mockAdb(booted))
+      await agent.connect(`ws://localhost:${port}`)
+
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      await waitForOpen(browser)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+      await waitForType(browser, 'session:joined')
+
+      const readyPromise = waitForType(browser, 'device:ready')
+      browser.send(JSON.stringify({
+        type: 'device:boot',
+        requestId: 'rq-cold',
+        sessionId: agent.sessionId,
+        payload: { deviceId: 'avd:Pixel_8_API_34' },
+      }))
+      const ready = await readyPromise
+      expect((ready['payload'] as { cold?: boolean }).cold).toBe(cold)
+
+      agent.disconnect()
+      browser.close()
+    })
+
+    describe('run reset (flow run)', () => {
+      /** A booted emulator where `installed` are the packages `pm path` finds. Returns the `pm` calls made. */
+      async function bootWithReset(runReset: unknown, installed: string[], pathFails?: Error) {
+        const adb = mockAdb(true)
+        const pm: string[] = []
+        const runner = (adb as unknown as { runner: AdbRunner }).runner
+        vi.mocked(runner.exec).mockImplementation(async (...args: string[]) => {
+          const at = args.indexOf('pm')
+          if (at < 0) return ''
+          const [verb, pkg] = [args[at + 1]!, args[at + 2]!]
+          // The boot reads `pm list packages` for itself (Lean mode); only the reset's two verbs are recorded.
+          if (verb !== 'path' && verb !== 'clear') return ''
+          pm.push(`${verb} ${pkg}`)
+          if (verb === 'path') {
+            if (pathFails) throw pathFails
+            // What `pm path` does for a package that is not installed: exit 1, no output.
+            if (!installed.includes(pkg)) throw Object.assign(new Error('Command failed'), { code: 1, stdout: '', stderr: '' })
+            return `package:/data/app/${pkg}/base.apk`
+          }
+          if (verb === 'clear') return 'Success'
+          return ''
+        })
+        const agent = new AndroidAgent({}, adb)
+        await agent.connect(`ws://localhost:${port}`)
+        const browser = new WebSocket(`ws://localhost:${port}`)
+        await waitForOpen(browser)
+        browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+        await waitForType(browser, 'session:joined')
+        const readyPromise = waitForType(browser, 'device:ready')
+        browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-reset', sessionId: agent.sessionId, payload: { deviceId: 'avd:Pixel_8_API_34', runReset } }))
+        const payload = (await readyPromise)['payload'] as Record<string, unknown>
+        agent.disconnect(); browser.close()
+        return { pm, payload }
+      }
+
+      // A run replays from the same orientation whatever a person left: its boot stands the emulator's body up,
+      // although this device was already running. Mutation: drop `runReset` from the boot's upright.
+      it('stands the emulator\'s body up for a run, wherever it was left', async () => {
+        const adb = mockAdb(true)
+        ;(adb as unknown as { body: { at: number } }).body.at = 180
+        const agent = new AndroidAgent({}, adb)
+        // The wiring itself: this suite streams over scrcpy, which stands an emulator up whatever the boot asked.
+        const prepare = vi.spyOn(agent as unknown as { prepareBody(s: unknown, serial: string, upright: boolean): Promise<void> }, 'prepareBody')
+        await agent.connect(`ws://localhost:${port}`)
+        const browser = new WebSocket(`ws://localhost:${port}`)
+        await waitForOpen(browser)
+        browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+        await waitForType(browser, 'session:joined')
+        const ready = waitForType(browser, 'device:ready')
+        browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-reset-body', sessionId: agent.sessionId, payload: { deviceId: 'avd:Pixel_8_API_34', runReset: { uninstall: [], clear: [] } } }))
+        await ready
+        expect(prepare).toHaveBeenCalledWith(expect.anything(), 'emulator-5554', true)
+        expect((adb as unknown as { body: { at: number } }).body.at).toBe(0)
+        agent.disconnect(); browser.close()
+      })
+
+      it('clears every app it was named, installed ones only, and reports app-data', async () => {
+        const { pm, payload } = await bootWithReset({ uninstall: ['com.example.app'], clear: ['com.example.helper'] }, ['com.example.app'])
+        expect(pm).toEqual(['path com.example.app', 'clear com.example.app', 'path com.example.helper'])
+        // The scrcpy backend has no gRPC client, so the clipboard is not reset and not claimed.
+        expect(payload['runReset']).toEqual({ done: ['app-data'], failed: [] })
+      })
+
+      // Only "not installed" is nothing to clear: a device that cannot answer has cleared nothing.
+      it('fails app-data when the package manager cannot answer, rather than calling the app clean', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        const offline = Object.assign(new Error('Command failed'), { code: 1, stdout: '', stderr: 'error: device offline' })
+        const { payload } = await bootWithReset({ uninstall: ['com.example.app'], clear: [] }, ['com.example.app'], offline)
+        expect(payload['runReset']).toEqual({ done: [], failed: ['app-data'] })
+      })
+
+      // Failing the step does not stop a clear still running on the device, and the run installs right after the ready.
+      it('fails the boot instead of announcing it while a pm clear is still running', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        vi.spyOn(console, 'error').mockImplementation(() => {})
+        const adb = mockAdb(true)
+        const runner = (adb as unknown as { runner: AdbRunner }).runner
+        vi.mocked(runner.exec).mockImplementation(async (...args: string[]) => {
+          const at = args.indexOf('pm')
+          if (at < 0) return ''
+          if (args[at + 1] === 'path') return 'package:/data/app/com.example.app/base.apk'
+          if (args[at + 1] === 'clear') return new Promise<string>(() => {})
+          return ''
+        })
+        const agent = new AndroidAgent({ runResetCmdTimeoutMs: 50 }, adb)
+        await agent.connect(`ws://localhost:${port}`)
+        const browser = new WebSocket(`ws://localhost:${port}`)
+        await waitForOpen(browser)
+        browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+        await waitForType(browser, 'session:joined')
+        const seen: string[] = []
+        browser.on('message', (d) => { const m = JSON.parse(String(d)) as { type: string }; if (m.type === 'device:ready' || m.type === 'device:boot-error') seen.push(m.type) })
+        const failed = waitForType(browser, 'device:boot-error')
+        browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-late-clear', sessionId: agent.sessionId, payload: { deviceId: 'avd:Pixel_8_API_34', runReset: { uninstall: ['com.example.app'], clear: [] } } }))
+        const e = await failed
+        expect(e['requestId']).toBe('rq-late-clear')
+        expect(String(e['message'])).toContain('pm clear from a run reset is still running')
+        expect(seen).toEqual(['device:boot-error'])
+        agent.disconnect(); browser.close()
+      })
+
+      // The clear outlives the boot that started it; a newer boot, which asked for no reset, must not announce over it.
+      it('holds a newer boot\'s ready for a pm clear an older boot left running', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        vi.spyOn(console, 'error').mockImplementation(() => {})
+        const adb = mockAdb(true)
+        const runner = (adb as unknown as { runner: AdbRunner }).runner
+        let releaseClear!: (out: string) => void
+        let clearStarted!: () => void
+        const started = new Promise<void>((r) => { clearStarted = r })
+        vi.mocked(runner.exec).mockImplementation(async (...args: string[]) => {
+          const at = args.indexOf('pm')
+          if (at < 0) return ''
+          if (args[at + 1] === 'path') return 'package:/data/app/com.example.app/base.apk'
+          if (args[at + 1] === 'clear') { clearStarted(); return new Promise<string>((r) => { releaseClear = r }) }
+          return ''
+        })
+        const agent = new AndroidAgent({ runResetCmdTimeoutMs: 2_000 }, adb)
+        await agent.connect(`ws://localhost:${port}`)
+        const browser = new WebSocket(`ws://localhost:${port}`)
+        await waitForOpen(browser)
+        browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+        await waitForType(browser, 'session:joined')
+        const order: string[] = []
+        browser.on('message', (d) => { const m = JSON.parse(String(d)) as { type: string; requestId?: string }; if (m.type === 'device:ready') order.push(`ready:${m.requestId}`) })
+        browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-old', sessionId: agent.sessionId, payload: { deviceId: 'avd:Pixel_8_API_34', runReset: { uninstall: ['com.example.app'], clear: [] } } }))
+        await started
+        const ready = waitForType(browser, 'device:ready')
+        browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-new', sessionId: agent.sessionId, payload: { deviceId: 'avd:Pixel_8_API_34' } }))
+        await new Promise((r) => setTimeout(r, 200))
+        order.push('clear-settled')
+        releaseClear('Success')
+        expect((await ready)['requestId']).toBe('rq-new')
+        expect(order).toEqual(['clear-settled', 'ready:rq-new'])
+        agent.disconnect(); browser.close()
+      })
+
+      // A client that joins without booting (MCP's connect_device) reaches the app commands without the boot's wait.
+      it('holds an app command for a pm clear a failed reset left running', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        vi.spyOn(console, 'error').mockImplementation(() => {})
+        const adb = mockAdb(true)
+        const runner = (adb as unknown as { runner: AdbRunner }).runner
+        let releaseClear!: (out: string) => void
+        vi.mocked(runner.exec).mockImplementation(async (...args: string[]) => {
+          const at = args.indexOf('pm')
+          if (at < 0) return ''
+          if (args[at + 1] === 'path') return 'package:/data/app/com.example.app/base.apk'
+          if (args[at + 1] === 'clear') return new Promise<string>((r) => { releaseClear = r })
+          return ''
+        })
+        const order: string[] = []
+        vi.spyOn(adb, 'openUrl').mockImplementation(async () => { order.push('open-url') })
+        const agent = new AndroidAgent({ runResetCmdTimeoutMs: 500 }, adb)
+        await agent.connect(`ws://localhost:${port}`)
+        const browser = new WebSocket(`ws://localhost:${port}`)
+        await waitForOpen(browser)
+        browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+        await waitForType(browser, 'session:joined')
+        const failed = waitForType(browser, 'device:boot-error')
+        browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-stuck', sessionId: agent.sessionId, payload: { deviceId: 'avd:Pixel_8_API_34', runReset: { uninstall: ['com.example.app'], clear: [] } } }))
+        await failed
+        const done = waitForType(browser, 'open-url:done')
+        browser.send(JSON.stringify({ type: 'open-url', requestId: 'rq-url', sessionId: agent.sessionId, payload: { url: 'myapp://home' } }))
+        await new Promise((r) => setTimeout(r, 30))
+        order.push('clear-settled')
+        releaseClear('Success')
+        await done
+        expect(order).toEqual(['clear-settled', 'open-url'])
+        agent.disconnect(); browser.close()
+      })
+
+      it('never hands an id that is not an app id to the device shell', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        const { pm, payload } = await bootWithReset({ uninstall: [], clear: ['x;reboot'] }, [])
+        expect(pm).toEqual([])
+        expect(payload['runReset']).toEqual({ done: [], failed: ['app-data'] })
+      })
+
+      it('resets nothing for a boot that did not ask', async () => {
+        const { pm, payload } = await bootWithReset(undefined, ['com.example.app'])
+        expect(pm).toEqual([])
+        expect(payload).not.toHaveProperty('runReset')
+      })
     })
 
   })
@@ -1186,10 +1464,12 @@ describe('AndroidAgent', () => {
         const agent = new AndroidAgent({}, adb)
         await agent.connect(`ws://localhost:${port}`)
         const browser = await boot(agent, 'full-erase')
-        await waitForType(browser, 'device:ready')
+        const ready = await waitForType(browser, 'device:ready')
 
         expect(shutdown).toHaveBeenCalledWith('emulator-5554')
         expect(wipedOnFirstLaunch(agent)).toBe(true)
+        // adb saw it running, and the boot still brought it up from off: the gate must charge it.
+        expect((ready['payload'] as { cold?: boolean }).cold).toBe(true)
 
         agent.disconnect(); browser.close()
       })
@@ -1701,11 +1981,11 @@ describe('AndroidAgent', () => {
         // The restart used to be a flag on the shared state, and the boot read it as its own.
         process.env.TAPFLOW_ANDROID_BACKEND = 'grpc'
         const adb = mockAdb(true)
-        // A device that folds gets stood upright by the normalisation; that write is what is counted.
-        const upright = vi.spyOn(adb, 'setRotation').mockResolvedValue(undefined)
         const { agent, browser } = await joinedAgent(adb)
         vi.spyOn(agent as unknown as { listPostures(id: string): Promise<unknown[]> }, 'listPostures')
           .mockResolvedValue([{ id: 'half-open', label: 'Half open' }])
+        // The normalisation itself is what is counted: it no longer writes anything a spy on adb could see.
+        const upright = vi.spyOn(agent as unknown as { normaliseOnBoot(): Promise<void> }, 'normaliseOnBoot')
         browser.send(boot(agent.sessionId, 'rq-a'))
         await waitForType(browser, 'device:ready')
         expect(upright).toHaveBeenCalledTimes(1)
@@ -2546,6 +2826,40 @@ describe('AndroidAgent', () => {
         expect(control.touchUp).toHaveBeenCalledWith(0, 108, 480)
       })
 
+      // A client leaving mid-gesture sends a cancel, then an end (#1115). The cancel closes the gesture's record before
+      // anything awaits, so the end finds nothing to complete and lifts nothing.
+      it('touch:cancel cancels at the last touched px, and the end after it lifts nothing', async () => {
+        const control = getState().scrcpySession!.control
+        const errored = waitForType(browser, 'input:error')
+        inject({ type: 'input:touch:start', payload: { x: 0.1, y: 0.2 } })
+        inject({ type: 'input:touch:cancel' })
+        inject({ type: 'input:touch:end', requestId: 'rq-after-cancel' })
+        expect(control.touchCancel).toHaveBeenCalledWith(0, 108, 480)
+        expect(control.touchUp).not.toHaveBeenCalled()
+        expect((await errored)['reason']).toBe('no-gesture')
+      })
+
+      it('touch:cancel on the adb path drops the gesture instead of replaying it', () => {
+        const state = getState()
+        state.scrcpySession = null
+        state.grpcClient = null
+        inject({ type: 'input:touch:start', payload: { x: 0.5, y: 0.5 } })
+        inject({ type: 'input:touch:cancel' })
+        inject({ type: 'input:touch:end', requestId: 'rq-adb-cancel' })
+        expect(state.touchHelper!.touchCancel).toHaveBeenCalledTimes(1)
+        expect(state.touchHelper!.touchEnd).not.toHaveBeenCalled()
+      })
+
+      // A touch cancel closes a touch only: taking an open pinch's record would leave its second pointer down.
+      it('touch:cancel leaves an open pinch to its own end', () => {
+        const control = getState().scrcpySession!.control
+        inject({ type: 'input:pinch:start', payload: { f0: { x: 0.4, y: 0.5 }, f1: { x: 0.6, y: 0.5 } } })
+        inject({ type: 'input:touch:cancel' })
+        inject({ type: 'input:pinch:end', requestId: 'rq-pinch-after' })
+        expect(control.touchCancel).not.toHaveBeenCalled()
+        expect(control.pinchEnd).toHaveBeenCalledTimes(1)
+      })
+
       // followups H-F: touch:end acks input:done when dispatched to a booted device (pointer channel present + adb reports booted).
       it('acks input:done on touch:end for a booted session', async () => {
         const done = waitForType(browser, 'input:done')
@@ -2558,6 +2872,44 @@ describe('AndroidAgent', () => {
         // the same reason — a gesture is dozens of frames and two can overlap, so a correlator read from
         // shared state would answer one input with another's id, which is #499 rebuilt inside the agent.
         expect(ack.requestId).toBe('rq-in1')
+      })
+
+      // Body mode measures the pointer on the frame and says so. The turn is the newest frame's skin, so a touch
+      // right after a turn lands where it was aimed while the chrome still describes the turn before.
+      // Mutation: drop `fromFrame` from either handler, or read `state.skin` (the chrome's) instead of the frame's.
+      describe('a point measured on the frame', () => {
+        it('is turned by the frame\'s skin', () => {
+          const control = getState().scrcpySession!.control
+          getState().latestFrame = { w: 2400, h: 1080, skin: 'REVERSE_LANDSCAPE' }
+          inject({ type: 'input:touch:start', payload: { x: 0.1, y: 0.2, space: 'frame' } })
+          // frame (0.1,0.2) on a body a quarter clockwise is screen (0.2,0.9): 216, 2160
+          expect(control.touchDown).toHaveBeenCalledWith(0, 216, 2160)
+          inject({ type: 'input:touch:move', payload: { x: 0.1, y: 0.2, space: 'frame' } })
+          expect(control.touchMove).toHaveBeenCalledWith(0, 216, 2160)
+        })
+
+        it('lands the same while the screen\'s rotation still lags the frame', () => {
+          const control = getState().scrcpySession!.control
+          Object.assign(getState(), { latestFrame: { w: 2400, h: 1080, skin: 'REVERSE_LANDSCAPE' }, rotation: 90 })
+          inject({ type: 'input:touch:start', payload: { x: 0.1, y: 0.2, space: 'frame' } })
+          expect(control.touchDown).toHaveBeenCalledWith(0, 216, 2160)
+        })
+
+        it('is not turned by a stale chrome skin', () => {
+          const control = getState().scrcpySession!.control
+          Object.assign(getState(), { latestFrame: { w: 1080, h: 2400, skin: 'PORTRAIT' }, skin: 'REVERSE_LANDSCAPE' })
+          inject({ type: 'input:touch:start', payload: { x: 0.1, y: 0.2, space: 'frame' } })
+          expect(control.touchDown).toHaveBeenCalledWith(0, 108, 480)
+        })
+
+        it('is the screen when no skin is known, and when the sender names no space', () => {
+          const control = getState().scrcpySession!.control
+          inject({ type: 'input:touch:start', payload: { x: 0.1, y: 0.2, space: 'frame' } })
+          expect(control.touchDown).toHaveBeenLastCalledWith(0, 108, 480)
+          getState().latestFrame = { w: 2400, h: 1080, skin: 'REVERSE_LANDSCAPE' }
+          inject({ type: 'input:touch:start', payload: { x: 0.1, y: 0.2 } })
+          expect(control.touchDown).toHaveBeenLastCalledWith(0, 108, 480)
+        })
       })
     })
 
@@ -2577,9 +2929,51 @@ describe('AndroidAgent', () => {
         inject({ type: 'input:pinch:end', requestId: 'rq-pinch' })
         expect(control.pinchEnd).toHaveBeenCalledOnce()
       })
+
+      it('turns both fingers of a frame pinch by the frame\'s skin', () => {
+        const control = getState().scrcpySession!.control
+        getState().latestFrame = { w: 2400, h: 1080, skin: 'REVERSE_LANDSCAPE' }
+        const payload = { f0: { x: 0.2, y: 0.3 }, f1: { x: 0.8, y: 0.9 }, space: 'frame' }
+        inject({ type: 'input:pinch:start', payload })
+        // f0 → screen (0.3,0.8): 324, 1920 · f1 → (0.9,0.2): 972, 480
+        expect(control.pinchStart).toHaveBeenCalledWith(324, 1920, 972, 480)
+        inject({ type: 'input:pinch:move', payload })
+        expect(control.pinchMove).toHaveBeenCalledWith(324, 1920, 972, 480)
+      })
     })
 
     describe('input — rotate', () => {
+      // A `direction` comes only from a viewer drawing the body. With no gRPC client — a stream restarting, or a
+      // step that ran after its session was cleaned up — it must still never take the toggle, which writes
+      // `wm user-rotation lock`. Mutation: gate the body turn on `grpcClient` alone.
+      it('turns the body for a direction, and never locks, when no gRPC client is up', async () => {
+        const rotateSpy = vi.spyOn(adb, 'setRotation')
+        inject({ type: 'input:rotate', payload: { direction: 'clockwise' } })
+        await vi.waitFor(() => expect((adb as unknown as { body: { at: number } }).body.at).toBe(90))
+        expect(rotateSpy).not.toHaveBeenCalled()
+      })
+
+      // A real device has no body; nothing that draws one sends it a direction, and the toggle is not an answer.
+      // Mutation: let the direction fall through to the toggle.
+      it('ignores a direction for a device with no body', async () => {
+        const rotateSpy = vi.spyOn(adb, 'setRotation')
+        adb.setSerial('avd:Pixel_8_API_34', 'R58M1234567')
+        inject({ type: 'input:rotate', payload: { direction: 'clockwise' } })
+        inject({ type: 'input:rotate', payload: { orientation: 'landscape' } })
+        await vi.waitFor(() => expect(rotateSpy).toHaveBeenCalledTimes(1))
+        expect(rotateSpy).toHaveBeenCalledWith('R58M1234567', 3)
+        expect(adb.rotateBodyClockwise).not.toHaveBeenCalled()
+      })
+
+      // The toggle still locks an emulator streaming without gRPC, and that lock is tapflow's: the AVD is
+      // forgotten so the next gRPC session frees it. Mutation: leave the marker.
+      it('forgets having freed the AVD when the toggle locks an emulator', async () => {
+        const forgot: string[] = []
+        ;(agent as unknown as { rotationLock: { forget(n: string): void } }).rotationLock.forget = (n) => { forgot.push(n) }
+        inject({ type: 'input:rotate', payload: { orientation: 'landscape' } })
+        await vi.waitFor(() => expect(forgot).toEqual(['Pixel_8_API_34']))
+      })
+
       // An older dashboard sends no target, and toggles.
       it('toggles landscape and asks the device to rotate to canonical landscape (3)', async () => {
         const rotateSpy = vi.spyOn(adb, 'setRotation')
@@ -2663,12 +3057,12 @@ describe('AndroidAgent', () => {
         expect(rotateSpy).not.toHaveBeenCalled()
       })
 
-      // scrcpy does not go through `normaliseOnBoot`, so a reset placed there would miss it. This
-      // suite boots on scrcpy.
-      //
-      // Mutation: move the reset into `normaliseOnBoot`.
-      it('reads the rotation lock on a scrcpy boot', () => {
-        expect(adb.getUserRotation).toHaveBeenCalledWith('emulator-5554')
+      // scrcpy does not go through `normaliseOnBoot`, so the boot's body step sits ahead of the backend split —
+      // an emulator on scrcpy is read and stood up too. This suite boots on scrcpy. Mutation: move the step into
+      // `normaliseOnBoot`; or keep reading the rotation lock (`uprightOnBoot`) for an emulator.
+      it('reads where an emulator\'s body is held on a scrcpy boot, not its rotation lock', () => {
+        expect(adb.readBodyRotation).toHaveBeenCalledWith('emulator-5554')
+        expect(adb.getUserRotation).not.toHaveBeenCalled()
       })
     })
 
@@ -3089,6 +3483,17 @@ describe('AndroidAgent', () => {
         expect(helper().touchEnd).not.toHaveBeenCalled()
       })
 
+      // A cancel lets go with a cancel there too: an up on the channel serving now would complete the gesture (#1115).
+      it('cancels on the channel serving now when the one that opened the touch was replaced', () => {
+        inject({ type: 'input:touch:start', payload: { x: 0.25, y: 0.75 } })
+        const old = control()
+        replaceSession()
+        inject({ type: 'input:touch:cancel' })
+        expect(old.touchCancel).not.toHaveBeenCalled()
+        expect(control().touchCancel).toHaveBeenCalledWith(0, 270, 1800)
+        expect(control().touchUp).not.toHaveBeenCalled()
+      })
+
       it('answers no-gesture, not channel-down, when a restart has emptied everything', async () => {
         // The touch-down did land, on the channel the restart just dropped; the stream heals by itself
         // a moment later. `channel-down` would toast "not reaching this device" and tell MCP to reconnect.
@@ -3402,7 +3807,40 @@ describe('AndroidAgent', () => {
         const done = waitForType(browser, 'app:launch-done')
         inject({ type: 'app:launch', requestId: 'rqi-1', payload: { bundleId: 'com.example.app' } })
         await done
-        expect(launchSpy).toHaveBeenCalledWith('emulator-5554', 'com.example.app')
+        expect(launchSpy).toHaveBeenCalledWith('emulator-5554', 'com.example.app', undefined, false)
+      })
+
+      it('passes launch arguments through and reports their names', async () => {
+        const launchSpy = vi.spyOn(adb, 'launchApp').mockResolvedValue({ arguments: { flag: true } })
+        const done = waitForType(browser, 'app:launch-done')
+        inject({ type: 'app:launch', requestId: 'rqi-2', payload: { bundleId: 'com.example.app', arguments: { flag: true } } })
+        expect((await done)['applied']).toEqual({ arguments: ['flag'], env: [] })
+        expect(launchSpy).toHaveBeenCalledWith('emulator-5554', 'com.example.app', { arguments: { flag: true } }, false)
+      })
+
+      // The relay's defaults the device could not take are reported as not applied, which is what a run record shows.
+      it('reports what was delivered of the relay defaults, down to nothing', async () => {
+        const launchSpy = vi.spyOn(adb, 'launchApp').mockResolvedValue(undefined)
+        const done = waitForType(browser, 'app:launch-done')
+        inject({ type: 'app:launch', requestId: 'rqi-5', payload: { bundleId: 'com.example.app', arguments: { flag: true }, defaultsOnly: true } })
+        expect((await done)['applied']).toEqual({ arguments: [], env: [] })
+        expect(launchSpy).toHaveBeenCalledWith('emulator-5554', 'com.example.app', { arguments: { flag: true } }, true)
+      })
+
+      it('refuses options the shared check refuses, without launching', async () => {
+        const launchSpy = vi.spyOn(adb, 'launchApp')
+        const err = waitForType(browser, 'app:launch-error')
+        inject({ type: 'app:launch', requestId: 'rqi-3', payload: { bundleId: 'com.example.app', arguments: { '-x': 1 } } })
+        const msg = await err
+        expect(msg['requestId']).toBe('rqi-3')
+        expect(msg['message']).toMatch(/leading "-"/)
+        expect(launchSpy).not.toHaveBeenCalled()
+      })
+
+      it('answers an env launch with the platform refusal', async () => {
+        const err = waitForType(browser, 'app:launch-error')
+        inject({ type: 'app:launch', requestId: 'rqi-4', payload: { bundleId: 'com.example.app', env: { A: '1' } } })
+        expect((await err)['message']).toMatch(/env is iOS-only/)
       })
     })
 
@@ -3548,11 +3986,15 @@ describe('AndroidAgent', () => {
         `DeviceState{identifier=0, name='CLOSED'}\nDeviceState{identifier=1, name='HALF_OPENED'}`)
       // Folded, the way the previous session left it.
       vi.spyOn(adb, 'deviceState').mockResolvedValue(`Committed state: DeviceState{identifier=0, name='CLOSED'}`)
+      ;(adb as unknown as { body: { at: number } }).body.at = 90 // and turned, as a Fold AVD boots
 
       await bootDevice()
 
       expect(setPosture).toHaveBeenCalledWith('emulator-5554', '2')
-      expect(setRotation).toHaveBeenCalledWith('emulator-5554', 0)
+      // No rotation lock any more — that is what kept apps from following the body. And this device was already
+      // running, so its body is left where it is held: only a boot that brings it up, or a run, stands it up.
+      expect(setRotation).not.toHaveBeenCalled()
+      expect(adb.rotateBodyClockwise).not.toHaveBeenCalled()
 
       // **And before the stream, which is the half that took a second attempt.** Unfolding a
       // running stream makes the session's first act a resolution change, and this capture sends
@@ -3560,7 +4002,7 @@ describe('AndroidAgent', () => {
       // manual rotation produced a frame. Ordering is the fix, so ordering is what is held.
       expect(setPosture.mock.invocationCallOrder[0])
         .toBeLessThan(vi.mocked(EmulatorVideo).mock.invocationCallOrder[0]!)
-      expect(setRotation.mock.invocationCallOrder[0])
+      expect(vi.mocked(adb.readBodyRotation).mock.invocationCallOrder[0])
         .toBeLessThan(vi.mocked(EmulatorVideo).mock.invocationCallOrder[0]!)
     })
 
@@ -3600,6 +4042,26 @@ describe('AndroidAgent', () => {
     describe('clipboard bridge', () => {
       beforeEach(() => { grpcClipboardText = ''; grpcClipboardError = null; grpcClipboardApplyDelayMs = 0 })
       afterEach(() => { grpcClipboardError = null; grpcClipboardApplyDelayMs = 0 })
+
+      // `setClipboard` only schedules the change, so the step is done once the clipboard reads back empty — not before.
+      it('reports the clipboard reset only after the clipboard reads back empty', async () => {
+        grpcClipboardText = 'left by the last run'
+        grpcClipboardApplyDelayMs = 150
+        try {
+          browser = new WebSocket(`ws://localhost:${port}`)
+          await waitForOpen(browser)
+          browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+          await waitForType(browser, 'session:joined')
+          const readyPromise = waitForType(browser, 'device:ready')
+          browser.send(JSON.stringify({ type: 'device:boot', requestId: 'rq-reset-clip', sessionId: agent.sessionId, payload: { deviceId: 'avd:Pixel_8_API_34', runReset: { uninstall: [], clear: [] } } }))
+          const ready = await readyPromise
+          expect((ready['payload'] as { runReset?: unknown }).runReset).toEqual({ done: ['pasteboard'], failed: [] })
+          expect(grpcClipboardText).toBe('')
+        } finally {
+          grpcClipboardApplyDelayMs = 0
+          grpcClipboardText = ''
+        }
+      })
 
       // Same gate as iOS: the viewer only enables the bridge when this arrives.
       it('advertises the clipboard capability all the way to the viewer', async () => {
@@ -4588,15 +5050,15 @@ describe('what a rotation does on each backend', () => {
   // Mutation: await the re-read inside the queued step.
   it('does not hold the next rotation while the screen is re-read', async () => {
     const adb = mockAdb(true)
-    const set = vi.spyOn(adb, 'setRotation').mockResolvedValue(undefined)
     const agent = new AndroidAgent({}, adb)
     vi.spyOn(agent as unknown as { reconcileSerial(): Promise<boolean> }, 'reconcileSerial')
       .mockReturnValue(new Promise<boolean>(() => {}))
     internals(agent).deviceStates.set('s1', stateOn('grpc'))
     internals(agent).handleRelayMessage({ type: 'input:rotate', sessionId: 's1', payload: { orientation: 'landscape' } })
     internals(agent).handleRelayMessage({ type: 'input:rotate', sessionId: 's1', payload: { orientation: 'portrait' } })
-    await vi.waitFor(() => expect(set).toHaveBeenCalledTimes(2))
-    expect(set.mock.calls.map((c) => c[1])).toEqual([3, 0])
+    // On gRPC the body turns: a quarter to landscape, then three more round to upright.
+    await vi.waitFor(() => expect(adb.rotateBodyClockwise).toHaveBeenCalledTimes(4))
+    expect((adb as unknown as { body: { at: number } }).body.at).toBe(0)
   })
 
   it('does not re-describe the screen on scrcpy, which would blank the viewer', async () => {
@@ -4691,7 +5153,8 @@ describe('a posture change reports as soon as the guest commits', () => {
       readyState: 1,
       send: (d: string) => { if ((JSON.parse(d) as { type: string }).type === 'device:postures') order.push('device:postures') },
     }
-    const state = { deviceId: 'avd:Pixel_8_API_34', sessionId: 's1', booted: true } as unknown as TestState
+    // On scrcpy: the rotation carry these tests time runs only there.
+    const state = { deviceId: 'avd:Pixel_8_API_34', sessionId: 's1', booted: true, scrcpySession: {} } as unknown as TestState
     internals(agent).deviceStates.set('s1', state)
     internals(agent).handleRelayMessage({ type: 'input:posture', sessionId: 's1', payload: { postureId: '2' } })
     return order
@@ -4727,6 +5190,82 @@ describe('a posture change reports as soon as the guest commits', () => {
     // control sitting on its long stop.
     const order = await (async () => { const o = fold({ commitsAfter: 0, postureFails: true }); await settle(); return o })()
     expect(order).toContain('device:postures')
+  })
+})
+
+describe('a fold takes down the keyguard it put up', () => {
+  const STATES = `DeviceState{identifier=0, name='CLOSED'}\nDeviceState{identifier=1, name='HALF_OPENED'}`
+
+  /**
+   * Drives `input:posture` to `target` ('1' folds, '2' unfolds) with the keyguard reads answering `reads` in turn
+   * (the last repeating), and records the order of what the agent did.
+   */
+  function change(target: '1' | '2', reads: Array<{ showing: boolean; secure: boolean } | null>) {
+    const adb = mockAdb(true)
+    const order: string[] = []
+    vi.spyOn(adb, 'printDeviceStates').mockResolvedValue(STATES)
+    vi.spyOn(adb, 'deviceState').mockResolvedValue(`Committed state: DeviceState{identifier=0, name='${target === '1' ? 'CLOSED' : 'HALF_OPENED'}'}`)
+    vi.spyOn(adb, 'setPosture').mockImplementation(async () => { order.push('setPosture') })
+    vi.spyOn(adb, 'getDisplayMetrics').mockResolvedValue(null)
+    let n = 0
+    vi.spyOn(adb, 'keyguardState').mockImplementation(async () => { order.push('keyguardState'); return reads[Math.min(n++, reads.length - 1)]! })
+    const dismiss = vi.spyOn(adb, 'dismissKeyguard').mockImplementation(async () => { order.push('dismissKeyguard') })
+    const agent = new AndroidAgent({}, adb)
+    ;(agent as unknown as { ws: { readyState: number; send(d: string): void } }).ws = {
+      readyState: 1,
+      send: (d: string) => { if ((JSON.parse(d) as { type: string }).type === 'device:postures') order.push('device:postures') },
+    }
+    const state = { deviceId: 'avd:Pixel_8_API_34', sessionId: 's1', booted: true } as unknown as TestState
+    internals(agent).deviceStates.set('s1', state)
+    internals(agent).handleRelayMessage({ type: 'input:posture', sessionId: 's1', payload: { postureId: target } })
+    return { order, dismiss }
+  }
+
+  const settle = () => new Promise((r) => setTimeout(r, 400))
+  const up = { showing: true, secure: false }
+  const down = { showing: false, secure: false }
+
+  // Before the report, because the report is what a flow's `setPosture` waits for: its next step must find the app.
+  it('dismisses the keyguard a fold put up before reporting the posture, and reads it back', async () => {
+    const { order, dismiss } = change('1', [down, up, down])
+    await settle()
+    expect(dismiss).toHaveBeenCalledTimes(1)
+    const reported = order.indexOf('device:postures')
+    expect(order.indexOf('dismissKeyguard')).toBeLessThan(reported)
+    expect(order.slice(order.indexOf('dismissKeyguard'), reported)).toContain('keyguardState')
+  })
+
+  // Measured: the keyguard can still be on its way at the read that sees the commit.
+  it('waits a moment on a fold for the keyguard to come up', async () => {
+    const { dismiss } = change('1', [down, down, down, up, down])
+    await settle()
+    expect(dismiss).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves a keyguard that was already up before the change', async () => {
+    const { dismiss } = change('1', [up])
+    await settle()
+    expect(dismiss).not.toHaveBeenCalled()
+  })
+
+  it('leaves a secure keyguard for its credential', async () => {
+    const { dismiss } = change('1', [down, { showing: true, secure: true }])
+    await settle()
+    expect(dismiss).not.toHaveBeenCalled()
+  })
+
+  it('leaves the keyguard alone when it cannot be read', async () => {
+    const { dismiss } = change('1', [null, up])
+    await settle()
+    expect(dismiss).not.toHaveBeenCalled()
+  })
+
+  // Unfolding does not put one up, so it pays one read and no wait.
+  it('reads once after an unfold and does not wait', async () => {
+    const { order, dismiss } = change('2', [down])
+    await settle()
+    expect(dismiss).not.toHaveBeenCalled()
+    expect(order.filter((o) => o === 'keyguardState')).toHaveLength(2)
   })
 })
 
@@ -4783,19 +5322,13 @@ describe('what the delta review found', () => {
     }
   })
 
-  it('re-describes the screen after carrying the rotation across', async () => {
-    // A rotation changes the correction and not the frame's shape, so nothing in the stream
-    // reveals it and an idle screen sends no frame. The report has already gone out by then, so
-    // without this the picture is shown a quarter turn out — and `toDevicePx` maps taps through
-    // the same stale `state.rotation`.
+  // On gRPC the viewer draws the body, which a fold does not move, and Android picks the new panel's rotation
+  // from the sensor; a lock carried across is what kept apps from following the body. Mutation: carry it anyway.
+  it('carries no rotation lock across a fold on gRPC', async () => {
     const adb = mockAdb(true)
     vi.spyOn(adb, 'getDisplayMetrics').mockResolvedValue(metrics(270))
     const setRotation = vi.spyOn(adb, 'setRotation').mockResolvedValue(undefined)
     const agent = new AndroidAgent({}, adb)
-    const sent: string[] = []
-    ;(agent as unknown as { ws: { readyState: number; send(d: string): void } }).ws = {
-      readyState: 1, send: (d: string) => sent.push((JSON.parse(d) as { type: string }).type),
-    }
     const state = {
       deviceId: 'avd:Pixel_8_API_34', sessionId: 's1', booted: true, grpcClient: {},
       videoWidth: 1080, videoHeight: 2424, displayWidth: 1080, displayHeight: 2424,
@@ -4804,9 +5337,7 @@ describe('what the delta review found', () => {
 
     await internals(agent).finishPosture(state, 'emulator-5554', 0)
 
-    expect(setRotation).toHaveBeenCalledWith('emulator-5554', 0)
-    expect(state.rotation).toBe(270)
-    expect(sent).toContain('session:chrome')
+    expect(setRotation).not.toHaveBeenCalled()
   })
 
   it('says nothing when there is no viewer to say it to', async () => {
@@ -5029,18 +5560,16 @@ describe('normaliseOnBoot', () => {
     expect(setPosture).not.toHaveBeenCalled()
   })
 
-  it('stands the device upright, and says so in the state the rotate toggle reads', async () => {
+  // The lock this used to write is what kept apps from following the body; standing up is the body step's
+  // now (`prepareBody`). Mutation: write the lock again.
+  it('writes no rotation lock on a foldable\'s boot', async () => {
     const { adb, agent } = agentIn('HALF_OPENED')
     const setRotation = vi.spyOn(adb, 'setRotation').mockResolvedValue(undefined)
-    // A session that left the device in landscape: both the device and the toggle must come back.
     const state = { deviceId: 'avd:Pixel_8_API_34', landscape: true } as unknown as TestState
 
     await internals(agent).normaliseOnBoot(state, 'emulator-5554')
 
-    expect(setRotation).toHaveBeenCalledWith('emulator-5554', 0)
-    // Without this the first press of the rotate button would toggle *back* to landscape on a
-    // device already standing upright, and do nothing visible.
-    expect(state.landscape).toBe(false)
+    expect(setRotation).not.toHaveBeenCalled()
   })
 
   it('settles between the two writes, because a lock written mid-swap is discarded', async () => {
@@ -5236,11 +5765,55 @@ describe('PosturableAgent (the wiring)', () => {
       '    init=1080x2424 cur=1080x2424\n mRotation=ROTATION_0')
     vi.spyOn(adb, 'getDisplayMetrics').mockResolvedValueOnce(before).mockResolvedValue(after)
     const agent = new AndroidAgent({}, adb)
+    // On scrcpy, where the viewer's toggle is the rotation — the only backend this carry is for.
+    internals(agent).deviceStates.set('s1', { deviceId: 'avd:Pixel_8_API_34', booted: true, grpcClient: null, scrcpySession: {} } as unknown as TestState)
 
     await agent.setPosture('avd:Pixel_8_API_34', '1')
 
     // 270° before, 0° after — so the rotation is put back, as quarter turns (3 = 270).
     expect(adb.setRotation).toHaveBeenCalledWith('emulator-5554', 3)
+  })
+
+  // A body-drawn emulator must never get a lock: it is what kept apps from following the body. `setPosture` takes a
+  // device, not a session, so it has to find the device's state to see gRPC — and an emulator with no session is
+  // drawn by its body when it next streams; a restarting gRPC stream has no client for a moment. Mutations: pass no
+  // state; carry when no session says otherwise; ask "is it gRPC" instead of "is it scrcpy".
+  it.each([
+    ['a gRPC session', { deviceId: 'avd:Pixel_8_API_34', booted: true, grpcClient: {} }],
+    ['a gRPC stream restarting', { deviceId: 'avd:Pixel_8_API_34', booted: true, grpcClient: null, scrcpySession: null }],
+    ['no session', null],
+  ])('carries no lock across a fold on an emulator with %s', async (_name, live) => {
+    const adb = posturableAdb()
+    const dm = await import('../displayMetrics')
+    vi.spyOn(adb, 'getDisplayMetrics')
+      .mockResolvedValueOnce(dm.parseDisplayMetrics('    init=2076x2152 cur=2152x2076\n mRotation=ROTATION_270'))
+      .mockResolvedValue(dm.parseDisplayMetrics('    init=1080x2424 cur=1080x2424\n mRotation=ROTATION_0'))
+    const agent = new AndroidAgent({}, adb)
+    if (live) internals(agent).deviceStates.set('s1', live as unknown as TestState)
+
+    await agent.setPosture('avd:Pixel_8_API_34', '1')
+
+    expect(adb.setRotation).not.toHaveBeenCalled()
+  })
+
+  // A boot that swaps scrcpy for gRPC during the settling read has already freed the lock this would write.
+  // Mutation: ask about the backend only before the read.
+  it('carries no lock when the stream turns gRPC while the carry settles', async () => {
+    const adb = posturableAdb()
+    const dm = await import('../displayMetrics')
+    const live = { deviceId: 'avd:Pixel_8_API_34', booted: true, grpcClient: null, scrcpySession: {} as unknown }
+    vi.spyOn(adb, 'getDisplayMetrics')
+      .mockResolvedValueOnce(dm.parseDisplayMetrics('    init=2076x2152 cur=2152x2076\n mRotation=ROTATION_270'))
+      .mockImplementation(async () => {
+        Object.assign(live, { scrcpySession: null, grpcClient: {} })
+        return dm.parseDisplayMetrics('    init=1080x2424 cur=1080x2424\n mRotation=ROTATION_0')
+      })
+    const agent = new AndroidAgent({}, adb)
+    internals(agent).deviceStates.set('s1', live as unknown as TestState)
+
+    await agent.setPosture('avd:Pixel_8_API_34', '1')
+
+    expect(adb.setRotation).not.toHaveBeenCalled()
   })
 
   it('leaves the rotation alone when the change did not disturb it', async () => {
@@ -5284,5 +5857,134 @@ describe('PosturableAgent (the wiring)', () => {
   it('is posturable by feature detection, whatever the device turns out to be', () => {
     // The capability is the agent's, not the device's — one AndroidAgent hosts both kinds.
     expect(isPosturable(new AndroidAgent({}, mockAdb()))).toBe(true)
+  })
+})
+
+// The body-turning model (four-way rotation): an emulator streaming over gRPC turns its body and says how far.
+describe('an emulator\'s body', () => {
+  const grpcState = (body: 0 | 90 | 180 | 270 | null = null) => ({
+    deviceId: 'avd:Pixel_8_API_34', sessionId: 's1', landscape: false, booted: true,
+    videoWidth: 1080, videoHeight: 2400, displayWidth: 1080, displayHeight: 2400,
+    rotation: 0, streamRotation: 0, skin: null, body, reconciling: false, screenWatch: null, cornerRadiusPx: 0,
+    grpcClient: {}, scrcpySession: null,
+  }) as unknown as TestState
+  const sentChromes = (agent: AndroidAgent) => {
+    const sent: Array<Record<string, unknown>> = []
+    ;(agent as unknown as { ws: { readyState: number; send(d: string): void } }).ws = {
+      readyState: 1, send: (d: string) => { const m = JSON.parse(d) as { type: string; payload: Record<string, unknown> }; if (m.type === 'session:chrome') sent.push(m.payload) },
+    }
+    return sent
+  }
+  const body = (adb: AdbWrapper) => (adb as unknown as { body: { at: 0 | 90 | 180 | 270 } }).body
+
+  // Mutations: send it on scrcpy; leave it out on gRPC.
+  it('reports how far the body is turned on gRPC, and nothing on scrcpy', () => {
+    const agent = new AndroidAgent({}, mockAdb(true))
+    const sent = sentChromes(agent)
+    internals(agent).sendChrome(grpcState(90))
+    internals(agent).sendChrome({ ...grpcState(90), grpcClient: null } as unknown as TestState)
+    expect(sent[0]!['bodyRotation']).toBe(90)
+    expect('bodyRotation' in sent[1]!).toBe(false)
+  })
+
+  // The skin a frame carries is the body inverted: REVERSE_LANDSCAPE is a quarter clockwise (measured — the frame
+  // then arrives as the device is held). Mutation: take the skin's degrees as they are.
+  it('takes the body from the frame\'s skin, inverted', async () => {
+    const adb = mockAdb(true)
+    vi.spyOn(adb, 'getDisplayMetrics').mockResolvedValue({ natural: { width: 1080, height: 2400 }, current: { width: 1080, height: 2400 }, rotation: 0 })
+    const agent = new AndroidAgent({}, adb)
+    const state = grpcState(0)
+    await internals(agent).reconcileScreen(state, 'emulator-5554', 2400, 1080, 'REVERSE_LANDSCAPE')
+    expect((state as unknown as { body: number }).body).toBe(90)
+  })
+
+  // A rotate's pass asks with the skin last *committed*; the frame that turned arrived first and is the truth.
+  // Seen on a Galaxy S23: the stale pass ran last and the viewer framed a landscape frame in a portrait shell.
+  // Mutation: reconcile with the asker's skin.
+  it('reconciles with the newest frame\'s skin, whoever asked', async () => {
+    const adb = mockAdb(true)
+    vi.spyOn(adb, 'getDisplayMetrics').mockResolvedValue({ natural: { width: 1080, height: 2400 }, current: { width: 1080, height: 2400 }, rotation: 0 })
+    const agent = new AndroidAgent({}, adb)
+    const state = { ...grpcState(0), skin: 'PORTRAIT', latestFrame: { w: 2400, h: 1080, skin: 'REVERSE_LANDSCAPE' } } as unknown as TestState
+    await internals(agent).reconcileSerial(state, 'emulator-5554', 1080, 2400, 'PORTRAIT')
+    expect((state as unknown as { skin: string }).skin).toBe('REVERSE_LANDSCAPE')
+    expect((state as unknown as { streamRotation: number }).streamRotation).toBe(270)
+    expect((state as unknown as { body: number }).body).toBe(90)
+  })
+
+  // A quarter clockwise or anticlockwise from where the body reads, and an older viewer's landscape met by
+  // either landscape. Mutations: turn from a remembered body; meet landscape with one landscape only.
+  it('turns the body from a fresh reading, a quarter at a time', async () => {
+    const adb = mockAdb(true)
+    const agent = new AndroidAgent({}, adb)
+    vi.spyOn(agent as unknown as { reconcileSerial(): Promise<boolean> }, 'reconcileSerial').mockResolvedValue(false)
+    internals(agent).deviceStates.set('s1', grpcState(0))
+    const rotate = (payload: unknown) => internals(agent).handleRelayMessage({ type: 'input:rotate', sessionId: 's1', payload })
+    const held = () => (internals(agent).deviceStates.get('s1') as unknown as { body: number }).body
+    rotate({ direction: 'clockwise' })
+    await vi.waitFor(() => expect(held()).toBe(90)) // confirmed, not merely sent
+    body(adb).at = 270 // turned in the emulator's own controls
+    rotate({ direction: 'clockwise' })
+    await vi.waitFor(() => expect(body(adb).at).toBe(0))
+    rotate({ direction: 'counterclockwise' })
+    await vi.waitFor(() => expect(body(adb).at).toBe(270))
+    vi.mocked(adb.rotateBodyClockwise).mockClear()
+    rotate({ orientation: 'landscape' })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(adb.rotateBodyClockwise).not.toHaveBeenCalled()
+  })
+
+  // A turn the emulator took and did not make leaves the body where it reads, not where it was asked to go.
+  // Mutation: record the target without confirming it.
+  it('keeps the body where it reads when a turn does not land', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const adb = mockAdb(true)
+    vi.mocked(adb.rotateBodyClockwise).mockResolvedValue(undefined) // takes it, does not turn
+    const agent = new AndroidAgent({}, adb)
+    const state = grpcState(0)
+    await internals(agent).prepareBody({ ...state, deviceId: 'avd:X' } as unknown as TestState, 'emulator-5554', false)
+    body(adb).at = 90
+    const s2 = grpcState(90)
+    await (agent as unknown as { turnBodyTo(s: TestState, serial: string, want: number): Promise<unknown> }).turnBodyTo(s2, 'emulator-5554', 0)
+    expect((s2 as unknown as { body: number }).body).toBe(90)
+  }, 10_000)
+
+  // Earlier tapflow versions locked the rotation and a lock cannot be told from one a person chose: freed the
+  // first time tapflow sees the AVD, never again. Mutations: free on every boot; never free.
+  it('frees the rotation lock once per AVD', async () => {
+    const adb = mockAdb(true)
+    const freedAvds = new Set<string>()
+    const agent = new AndroidAgent({ rotationLockMemory: { freed: (n) => freedAvds.has(n), markFreed: (n) => { freedAvds.add(n) }, forget: (n) => { freedAvds.delete(n) } } }, adb)
+    await internals(agent).prepareBody(grpcState(), 'emulator-5554', false)
+    await internals(agent).prepareBody(grpcState(), 'emulator-5554', false)
+    expect(adb.freeRotation).toHaveBeenCalledTimes(1)
+    expect([...freedAvds]).toEqual(['Pixel_8_API_34'])
+  })
+
+  // A marker that cannot be written is not a lock that stayed: the free is reported as done, and the body is
+  // still read. Mutation: share one try between the free and the marker.
+  it('does not call a freed lock unfreed when the marker cannot be written', async () => {
+    const adb = mockAdb(true)
+    body(adb).at = 90
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const agent = new AndroidAgent({ rotationLockMemory: { freed: () => false, markFreed: () => { throw new Error('EROFS') }, forget: () => {} } }, adb)
+    const state = grpcState()
+    await internals(agent).prepareBody(state, 'emulator-5554', false)
+    expect((state as unknown as { body: number }).body).toBe(90)
+    expect(warn.mock.calls.flat().join(' ')).not.toContain('could not free')
+  })
+
+  // Only a boot that brought the emulator up, or a run, stands the body up; otherwise it is read and left.
+  // Mutation: always stand it up.
+  it('stands the body up only when asked, and otherwise only reads it', async () => {
+    const adb = mockAdb(true)
+    body(adb).at = 270
+    const agent = new AndroidAgent({}, adb)
+    const left = grpcState()
+    await internals(agent).prepareBody(left, 'emulator-5554', false)
+    expect(body(adb).at).toBe(270)
+    expect((left as unknown as { body: number }).body).toBe(270)
+    await internals(agent).prepareBody(grpcState(), 'emulator-5554', true)
+    expect(body(adb).at).toBe(0)
   })
 })

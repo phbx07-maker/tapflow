@@ -1,6 +1,6 @@
 {
   "name": "@tapflowio/ios-agent",
-  "version": "0.27.1",
+  "version": "0.32.0",
   "description": "iOS simulator agent for tapflow — xcrun simctl control and screen streaming",
   "keywords": [
     "tapflow",
@@ -44,7 +44,9 @@
     "xctest-runner/TreeRunner",
     "xctest-runner/TapflowTreeRunner.xcodeproj",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "LICENSE-APACHE-2.0",
+    "NOTICE"
   ],
   "engines": {
     "node": ">=22.0.0"
@@ -59,20 +61,21 @@
     "test": "vitest run",
     "lint": "eslint src",
     "build:nethook": "./build-nethook.sh",
+    "build:guest-helper": "./build-guest-helper.sh",
     "test:netfilter": "./ios-netfilter/run-tests.sh"
   },
   "dependencies": {
     "@tapflowio/agent-core": "workspace:*",
     "@tapflowio/protocol": "workspace:*",
     "@tapflowio/audiotap-helper": "workspace:*",
-    "ws": "^8.22.0"
+    "ws": "^8.22.1"
   },
   "devDependencies": {
     "@tapflowio/relay": "workspace:*",
     "@tapflowio/test-utils": "workspace:*",
-    "@types/node": "^22.20.4",
-    "@types/ws": "^8.0.0",
+    "@types/node": "^22.20.5",
+    "@types/ws": "^8.18.2",
     "typescript": "^5.0.0",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   }
 }

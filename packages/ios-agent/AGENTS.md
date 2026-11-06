@@ -14,6 +14,10 @@ status: living
 
 `IOSAgent`: controls iOS simulators via `xcrun simctl`, streams frames using SimulatorKit IOSurface callbacks, and injects touch / keyboard / button events directly via SimDeviceLegacyHIDClient. No WebDriverAgent.
 
+A device with more than one panel — the iPhone Duo, Xcode 27.1 — takes a different input, capture and
+rotation path from every other iPhone, through an in-simulator helper. That is its own section below,
+"Multi-panel devices"; a single-panel device never touches it.
+
 It also takes **one** simulator off the network and puts it back (#607), which on a device with no radio takes three mechanisms rather than one — a host system extension, an injected library, and the status bar. That is its own section at the end of this file, and none of the three is safe to touch alone.
 
 ## HOW
@@ -116,11 +120,22 @@ An unmapped **button** still answers success: the device genuinely has no such b
 unmapped **key code** answers `unsupported` and keeps its existing prose, which names the code. That
 asymmetry is a decision, and it is why iOS never sends `unsupported` for a button while Android does.
 
+### The device list is re-read every 30 s (#1085)
+
+For a relay that announced `'device-updates'`, `DeviceListWatcher` (agent-core) re-reads `simctl list` and sends
+`agent:devices` when the list changed. `offerDevices` builds the list for both the register and the re-read, so the
+`--device` filter, form factors and the multi-panel exclusion cannot differ between them. **A re-read only adds to
+what it knows about device types**: it asks `integratedPanelCounts` only about a type it has not seen, because that
+call reads a plist it cannot open as one panel, and asking again could drop a Duo in use onto the Indigo path. A
+connect still re-reads every type, as before. `agent:devices-applied` is the one relay message with no `sessionId`,
+so it is handled before the filter that drops those.
+
 ## HOW NOT
 
 - Do not expose iOS-specific methods as public API if they are not in the `DeviceAgent` interface.
 - Do not reintroduce SCStream/ScreenCaptureKit — geometry coordinate mismatches cause double-frame issues.
 - Do not stream JPEG frames over WebRTC DataChannel — the channel silently closes on large messages (~236KB+; details in "WebSocket Binary streaming — transport choice" below).
+- Do not run a child process synchronously on a timer or a poll (`execFileSync`, `spawnSync`). The audio poll and the resource report each did, and a drag stuttered at their interval: [agent-event-loop-blocking.md](../../contributing/agent-event-loop-blocking.md).
 
 ---
 
@@ -162,6 +177,7 @@ only to the process that received the frame that opened it, and never revives a 
 | 9 | key press | self-contained — modifier down/up completes inside the frame |
 | 10 | button down (a=usagePage, b=usage) | self-contained |
 | 11 | button up (a=usagePage, b=usage) | self-contained — the helper keeps no record of which buttons are down, so a paired down is not a precondition |
+| 13 | touch cancel (coords unused — `lastX/lastY`) | continues — lifts the touch with a digitizer event masked Range\|Touch\|Cancel, which the app receives as `touchesCancelled`, not a tap (#1115; measured on Xcode 26 and 27.1, UIKit and SwiftUI). The helper records whether the down went out on the digitizer path; a mouse-path touch, or a cancel event that cannot be built, is lifted with an up instead, so a touch is never left down. **With nothing down it is dropped**: a cancel sent with no touch in progress crashed backboardd in another tool, which is also why `TouchHelper` writes it only while its own `touchDown` is set — `ownsGesture()` stays true after a gesture ends. It releases ownership, so the client's end that follows writes nothing |
 
 When changing the Swift source, **always update both locations simultaneously**:
 1. `src/touch-helper.swift` — stdin protocol changes
@@ -189,9 +205,16 @@ Five things about it are easy to undo by accident:
   does not, and they answer different questions: writes are gated on the first, replacement
   decisions on the second. Gating replacement on readiness would spawn a second helper while the
   first was still starting.
-  This window is not only reached after a death. `sendChromeData` starts the helper and
-  `device:ready` follows a local socket connect later — tens of ms — so **an MCP caller that taps
-  as soon as `boot_device` returns lands inside it**, which is how it was found.
+  This window is not only reached after a death. `sendChromeData` starts a fresh helper on every
+  boot, so **a client that acted on `device:ready` at once landed inside it** — an MCP caller tapping
+  as soon as `boot_device` returned, and a flow whose first step was an input (#1114). So a boot now
+  holds `device:ready` until the helper is ready (`awaitTouchReady`, ~185ms measured, overlapping the
+  stream connect), up to `TOUCH_READY_WAIT_MS` (5s, the helper's own start-up deadline); past that it
+  announces the device anyway, and the input is refused as `channel-starting` as before. It does not
+  fail the boot, unlike a multi-panel device's helper: here the stream works without input, and a
+  device with a picture and no boot answer would be worse. Restarting the helper on every boot is kept
+  rather than reusing a ready one: a simulator shut down or erased between two boots leaves the old
+  helper's HID client pointing at a device that is gone, ready and injecting nothing.
   A helper that never announces itself is replaced after `READY_DEADLINE_MS`. Without that,
   running-but-never-ready has no exit at all: nothing asks for a replacement because it is running,
   and every input is refused because it is not ready, so a wedge in the CoreSimulator device lookup
@@ -253,7 +276,7 @@ cd packages/ios-agent && swiftc src/touch-helper.swift -o bin/touch-helper
 ### screencapture-helper interface
 
 ```bash
-screencapture-helper <fps> <udid|booted> [jpeg|h264]
+screencapture-helper <fps> <udid|booted> [jpeg|h264] [--panel <w>x<h>]
 ```
 
 Reads the `com.apple.framebuffer.display` port directly via SimulatorKit IOSurface callbacks. The 3rd arg picks the codec (default `jpeg`); `h264` uses VideoToolbox (`VTCompressionSession`, baseline, B-frames off, periodic IDR, BT.709).
@@ -262,7 +285,7 @@ Output framing (length-prefixed):
 - **jpeg**: `[4-byte BE len][JPEG bytes] ...`
 - **h264**: `[4-byte BE len][flags:u8][Annex B NAL] ...` — `len` counts the flags byte; flags bit0 = keyframe (IDR). Keyframes carry SPS+PPS prepended.
 
-**stdin commands** (h264 only): a single `0x01` byte forces an IDR on the next frame. The relay sends this (via `stream:request-idr` → `ScreenCaptureStreamer.requestKeyframe()`) for drop-to-keyframe recovery, so the stream resyncs fast instead of waiting for the periodic IDR. JPEG ignores stdin.
+**stdin commands**: a single `0x01` byte forces an IDR on the next H.264 frame. The relay sends this (via `stream:request-idr` → `ScreenCaptureStreamer.requestKeyframe()`) for drop-to-keyframe recovery, so the stream resyncs fast instead of waiting for the periodic IDR; JPEG ignores it. A line `panel <w>x<h>` switches a multi-panel device's capture, for both codecs.
 
 **Env**:
 - `TAPFLOW_JPEG_QUALITY` (0–1, default `0.8`) — JPEG quality; the LAN bandwidth ↔ design-QA fidelity trade-off. Lower = fewer relay→browser drops on LAN, but more artifacts.
@@ -278,8 +301,8 @@ When the Swift binary interface changes, **always update both locations simultan
 Requires a TypeScript dist rebuild after compilation:
 ```bash
 cd packages/ios-agent
-swiftc src/screencapture-helper.swift -o bin/screencapture-helper \
-  -framework CoreVideo -framework ImageIO -framework VideoToolbox -framework CoreMedia
+swiftc src/screencapture-helper.swift -O -o bin/screencapture-helper \
+  -framework CoreVideo -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework Metal
 pnpm build
 ```
 
@@ -292,11 +315,12 @@ The iOS UI tree comes from a resident **XCUITest runner** that runs *inside* the
 - Source: `xctest-runner/` — xcodegen `project.yml` → **committed `.xcodeproj`** (no xcodegen at runtime).
   - `TreeHost` — minimal host app the UI-test target attaches to.
   - `TreeRunner` — the UI-test target: `TreeServer.swift` opens an `NWListener` HTTP server; `TreeServerTest.swift` starts it and blocks so the process stays resident.
-- Protocol: `GET /health` → `ok` (readiness); `GET /tree?bundleId=<id>` → the app's `XCUIApplication.debugDescription` (text). Port via `TAPFLOW_TREE_PORT` env (default `22087`). The simulator shares `localhost` with the host (WDA pattern), so the host reaches the in-simulator server directly.
-- `XCUITreeReader.ts` builds the runner once (`build-for-testing`, cached under `xctest-runner/build/`, gitignored), launches it (`test-without-building`, resident), polls `/health`, then fetches `/tree`. `xcuiTree.ts` parses the debugDescription text into the unified schema — kept a **pure function** so it stays unit-testable against the `xcuiTree.test.ts` fixture (Open Q9: a future Xcode format change fails there).
-- Queries by bundleId: the reader needs the foreground app's bundleId, tracked as `DeviceState.currentBundleId` on `app:launch`. `readUITree` throws an actionable `PlatformError` if no app has been launched — never a silent empty tree.
+- Protocol: `GET /health` → the token the host passed (readiness, and proof the runner is ours); `GET /tree?bundleId=<id>` → the app's `XCUIApplication.debugDescription` (text). The simulator shares `localhost` with the host (WDA pattern), so the host reaches the in-simulator server directly.
+- **One runner per simulator, on a port the runner picks.** The host passes `TEST_RUNNER_TAPFLOW_TREE_PORT=0` and `TEST_RUNNER_TAPFLOW_TREE_TOKEN` (xcodebuild strips the prefix; without it nothing arrives). The runner prints `TAPFLOW_TREE_READY port=<n>` once it is listening, and the host reads that line from xcodebuild's stdout (so no `-quiet`, and the pipe is drained for the runner's life), then requires `/health` to answer with its token. A fixed port let a runner that lost its port still look ready, while another simulator's runner answered every request: measured, not theoretical.
+- `XCUITreeReader.ts` builds the runner (`build-for-testing`, cached under `xctest-runner/build/`, gitignored) and rebuilds when `build/tapflow-runner.stamp` no longer matches the runner sources, the checked-in project and `xcodebuild -version`. It launches one runner per device (`test-without-building`, resident), then fetches `/tree` from that device's port. Faults on one device (a refused read, a start that never answered) drop only that device's runner. `xcuiTree.ts` parses the debugDescription text into the unified schema — kept a **pure function** so it stays unit-testable against the `xcuiTree.test.ts` fixture (Open Q9: a future Xcode format change fails there).
+- Queries by bundleId: the reader needs the foreground app's bundleId, tracked in `IOSAgent.lastBundleIds` on `app:launch` — deliberately outside `DeviceState`, so it survives a relay reconnect that rebuilds that map. `readUITree` throws an actionable `PlatformError` if no app has been launched — never a silent empty tree.
 - Frames: debugDescription frames are points; the parser normalizes them 0-1 against the `Window` frame (same coordinate space as the touch path).
-- Lifecycle: **lazy** — the runner starts on the first UI-tree query (so the manual QA / streaming path never pays the build/launch cost) and is killed on device shutdown / disconnect.
+- Lifecycle: started when an automation client (flow runner, MCP) boots the device, otherwise on the first UI-tree query, so the manual QA / streaming path never pays for it (about 650 MB per device). Killed on that device's shutdown, before an erase boot, and for every device on disconnect.
 - `enabled`: debugDescription does not expose it, so elements default to `enabled: true`. If fidelity needs it, switch to the private snapshot API (plan Open Q9).
 
 When changing the tree output shape, **update both locations simultaneously**:
@@ -313,8 +337,12 @@ cd packages/ios-agent/xctest-runner && xcodegen generate
 ### keyboard-helper interface
 
 ```bash
-keyboard-helper <show|hide> <udid|booted>
+keyboard-helper <show|hide> <udid|booted>   # single-shot
+keyboard-helper --daemon                     # stdin: "show <udid>\n" | "hide <udid>\n" → "ok\n" | "err <msg>\n"
 ```
+
+The agent only runs the daemon: `SimctlWrapper` holds one `KeyboardHelperDaemon` and queues one command
+at a time through it. The single-shot form is for hand-testing from a terminal.
 
 Loads `CoreSimulator.framework` directly and calls `SimDevice.setHardwareKeyboardEnabled(_:keyboardType:error:)`.
 No macOS Accessibility permission required.
@@ -340,7 +368,11 @@ rotation-helper <portrait|landscapeLeft|landscapeRight|portraitUpsideDown> <udid
 Acquires the `PurpleWorkspacePort` mach port via `SimDevice.lookup:error:` and sends a `GSEventTypeDeviceOrientationChanged` event directly.
 **No Simulator.app required. No Accessibility permission required.**
 
-UIDeviceOrientation rawValues: `portrait=1`, `portraitUpsideDown=2`, `landscapeRight=3`, `landscapeLeft=4`
+Values sent: `portrait=1`, `portraitUpsideDown=2`, `landscapeRight=3`, `landscapeLeft=4`. **The landscape
+names are `UIInterfaceOrientation`'s, not the device's**: the record carries a `UIDeviceOrientation`, and
+`3` there is `landscapeLeft`. Measured on Xcode 27 with `devicectl device orientation get`: what this helper
+calls `landscapeRight` the device reports as `landscapeLeft`. `PURPLE_ARGS` in `IOSAgent.ts` swaps the two
+for the physical model; anything else that maps this helper onto a physical orientation must do the same.
 
 Unlike the legacy `osascript` approach (bringing Simulator.app to the foreground and pressing Cmd+Arrow), this sets the absolute orientation directly, so it works regardless of the current state.
 
@@ -355,23 +387,19 @@ swiftc packages/ios-agent/src/rotation-helper.swift \
 
 ### IOSurface capture — timer-driven strategy
 
-IOSurface callbacks alone do not deliver frames when the screen is static.
-Use `DispatchSourceTimer` alongside callbacks to maintain a consistent FPS regardless of callback activity.
+IOSurface callbacks alone do not deliver frames when the screen is static, so a `DispatchSourceTimer` on
+`captureQueue` emits at the stream's fps and reads `latestSurface` each tick (`screencapture-helper.swift`).
 
-```swift
-// callback: only updates latestSurface
-let onFrame: @convention(block) () -> Void = {
-    captureQueue.async { updateLatestSurface() }
-}
+**Do not look the surface up in the frame callback.** The frame callback fires for every frame the simulator draws
+(60 a second or more while anything moves), and walking the descriptors there cost ~3 points of a core while a video
+played (callbacks alone 4.0%, callbacks that return at once 0.7%, measured). The answer does not change: the simulator
+draws each panel into one surface in place, and four rotations and an appearance change left the same surface id and
+size, with one surfaces-changed callback at registration (iOS 26). So `updateLatestSurface` runs on the
+surfaces-changed callback, on a `panel` selection, and once a second from the timer as a fallback for a runtime that
+swaps a surface without saying so. The frame callback only feeds capture-wait, and only under
+`TAPFLOW_STREAM_METRICS=1`.
 
-// timer: encodes the latest surface every tick
-let timer = DispatchSource.makeTimerSource(queue: captureQueue)
-timer.schedule(deadline: .now(), repeating: 1.0 / fps)
-timer.setEventHandler {
-    guard let surf = latestSurface, let jpeg = encodeJPEG(surf) else { return }
-    writeFrame(jpeg)
-}
-```
+The helper is compiled with `-O` (`ScreenCaptureStreamer.ts`); unoptimised it cost ~2 points of a core more.
 
 ---
 
@@ -379,10 +407,13 @@ timer.setEventHandler {
 
 **When**: reading the framebuffer IOSurface to encode (both the H.264 and JPEG paths go through it).
 
-**How**: don't encode the live surface. `copySurfaceStable` memcpys it into a private, reused
+**How**: don't encode the live surface. `copySurfaceStable` copies it into a private, reused
 buffer and brackets the copy with `IOSurfaceGetSeed`; if the seed moved, the simulator drew
 during the copy (possibly sheared) → retry (budget 4). `encodeH264`/`encodeJPEG` then read that
-snapshot.
+snapshot. The copy is a Metal blit (`GPUSurfaceCopier`, ~4% of a core while a video plays against ~7% for the memcpy),
+**waited for before the seed is read again** — that wait is what keeps the bracket meaningful. A surface the blit
+cannot take (not 32-bit BGRA, a row stride Metal cannot wrap — Metal aborts the process on one rather than refusing —
+or no Metal) is memcpy'd, frame by frame; the helper logs each reason once.
 
 **Why** (not obvious from the code):
 - The simulator draws into a **single IOSurface in place** (the static-skip seed relies on that),
@@ -398,9 +429,9 @@ snapshot.
 - This is distinct from the relay/agent **keyframe-aware backpressure** fix (orphan P-frames under
   drop): that is a transport-drop artifact; this is a source-pixel tear. Both can look like scroll
   tearing; they need separate fixes.
-- Reuse safety: downscale reads the snapshot synchronously (vImage) before the next tick; native
-  hands it to VTEncode but full-res encode is far slower than the frame interval, so the in-flight
-  encode never overlaps the next copy. `TAPFLOW_STREAM_METRICS=1` logs the retry/exhausted counts
+- Reuse safety: downscale reads the snapshot synchronously (vImage) before the next tick; native hands it to VTEncode, and a hardware encode of one frame is expected to be far shorter than the 33 ms
+  frame interval, so the in-flight encode does not overlap the next copy (an expectation, not a measurement of the
+  encode on its own). `TAPFLOW_STREAM_METRICS=1` logs the retry/exhausted counts
   (and the per-frame `capture-wait` poll gap) — formats and the full instrumentation surface are in
   [`contributing/measurement.md`](../../contributing/measurement.md).
 
@@ -448,7 +479,7 @@ right-anchor button: margin.right = max(imgWidth + rollover.x, 0)
 
 Button center (expanded canvas): `left-anchor: margin.left + rollover.x`  
 Render order: `behindBtns → composite → onTopBtns`  
-Cache key: `tapflow-frame-v2-{chromeName}.png`
+Cache key: `tapflow-frame-v3-{chromeName}-c{expandedW}x{expandedH}.png` on the composite path, `tapflow-frame-nineslice-nb-{chromeName}-{screenW}x{screenH}-c{expandedW}x{expandedH}.png` on the nine-slice one. The expanded canvas size is in the key because the same chrome renders at different sizes once buttons expand it.
 
 **Screen corner radius**: outer radius is read from `paths.simpleOutsideBorder.cornerRadiusX` in `chrome.json`.
 ```text
@@ -511,6 +542,110 @@ issued for a device the list called `booted` too. Nothing short-circuits on the 
 **`device:ready` is not a sync point.** It is sent as soon as the stream is handed off, before the helpers a test is usually about to read are observable — so `waitForType(browser, 'device:ready')` returning does not mean `MockCapture` or `MockTouchHelper` has been constructed. Always `vi.waitFor` on the mock you are about to read, never on the message alone.
 
 There used to be a second reason: the relay replayed `device:ready` on `session:start` for any session whose device was up at registration, so the wait could latch an ack that belonged to no boot at all — that is what made the codec-negotiation test flake at ~2/10 suite runs. The replay now keys off whether the session announced a stream (relay `Session.readySent`), so a freshly registered `mockSimctl(true)` session no longer produces one. The `vi.waitFor` rule stands on the first reason alone.
+
+---
+
+### Multi-panel devices (iPhone Duo)
+
+A device type whose `capabilities.plist` lists more than one integrated display is registered as
+`formFactor: 'foldable'` and runs on a path of its own. `TypePanels` holds what is known per device type
+before boot (each panel's frame, its native turn, `scaleBasis`); `panels.ts` reads the booted panels from
+`simctl io <udid> enumerate`. **Every other device skips all of it** — no helper, no devicectl polling — and
+an Xcode 26 host, which has no such device type, never reaches it.
+
+#### Input goes through `guest-helper`, inside the simulator
+
+On a multi-panel device the host's Indigo path has no live receiver for the cover's touches, and Indigo keys,
+buttons and the Purple rotation event are dropped. So touch, keys, buttons, the hinge and the orientation
+picker all go through `src/guest-helper.m`, an iOS-simulator executable started with `xcrun simctl spawn`
+that dispatches HID events on virtual services it registers. Its stdin protocol is in the file's header.
+
+- **Every private symbol for this device lives in that one file**, opened with `dlopen`. A runtime that
+  refuses one makes it print `fatal`, and the boot fails with that reason — the device is shut down only if
+  the boot brought it up. So does a helper that is not ready within `HELPER_BOOT_READY_MS` (60 s): one that
+  dies without `fatal` is relaunched for ever, which a session can wait out and a boot cannot. Nothing is
+  half-offered: no helper means no input, so the device is refused.
+- **Before connecting, only two things are checked**: that `bin/guest-helper` exists and that `devicectl` is
+  found. Either missing leaves every multi-panel device out of the list. Whether the runtime accepts the
+  helper is known only at boot.
+- **A boot that brings the device up stops the helper and forgets the readings of the boot before.** A
+  simulator shut down outside tapflow (quitting DeviceHub shuts every one) left them in place, and the next
+  boot waited out the old helper's respawn cooldown and started from the panel lit before the shutdown. A
+  devicectl read still in flight at that moment is dropped too (`forget` bumps a generation).
+- **It is a committed binary**, built by `build-guest-helper.sh` (any Xcode's iphonesimulator SDK, arm64,
+  ad-hoc signed) and recorded in `guest-helper-shipped.json`; `scripts/__tests__/guestHelperArtifactFresh.test.mjs`
+  fails when the source moved and the binary did not. Same pattern as the network hook's dylib.
+- **A service registered is not a service usable.** A tap within 50 ms of registration is dropped, one at
+  100 ms lands (measured, Xcode 27.1). Everything is registered at start and `ready` comes 300 ms after.
+- **`GuestHelper` is `TouchHelper`'s lifecycle with three differences**, listed in its header: the process
+  spawned is `simctl spawn`, not the helper, and the two do not die together, so the helper's own pid is
+  killed separately and stale helpers are found with `pgrep` before each spawn; `fatal` is final; running
+  out of the respawn budget is not.
+- **`hinge` gets a 30 s answer deadline, not 10.** On a loaded 8 GB Mac the answer came after 10.8 s, the
+  helper was replaced as wedged, and the next fold was dropped. A fold's success is the panel lighting,
+  watched at the same time, never the helper's answer.
+
+#### Which panel is lit is read, never inferred
+
+Both panels report powered on, and the host cannot tell from the angle it sent which one SpringBoard lit.
+`PanelState` reads `devicectl device info displays` (the `active` panel), and that reading decides where
+touches go, which panel is captured and which frame is drawn.
+
+- **A fold takes 4–6 s to light its panel**, so `setPosture` waits up to `FOLD_SETTLE_MS` (10 s). The
+  sweep ending is not the fold landing.
+- **A panel change nobody asked for is followed only after holding `PANEL_HOLD_MS` (4 s).** A Duo booted
+  after an erase lit its unfolded panel for up to 3.2 s and went back to the cover, once in two boots
+  (measured); followed, the viewer swapped to a dark panel and back. tapflow's own fold is confirmed at once.
+- **Two postures, `closed` 0° and `open` 180°.** DeviceHub's half-open 130° lights the same panel as flat,
+  so a third step would read as a press that did nothing; unfolding to 130 left DeviceHub drawing the device
+  half open. Same reasoning as Android leaving out HALF_OPENED's twin.
+- **Folds made outside tapflow are polled**, every 2 s while anything is moving and every 6 s once nothing
+  has for 30 s. Each devicectl read costs ~0.2 s of CPU; a flat 2 s poll held ~18% of a core for as long as
+  a session was open. A change the poll sees, or a fold or turn sent from tapflow, brings the 2 s poll back.
+
+#### Capture, frame and scale follow the lit panel
+
+The capture helper is pointed at the lit panel by size (`ScreenCaptureStreamer.selectPanel`); before that it
+took the largest surface, which is the unfolded panel, dark while folded. Each panel has its own frame — the
+chrome id `simctl io enumerate` gives it (cover `phone15`, unfolded `phone14`; Duo-only shapes, not iPhone
+14/15). `ChromeData.scaleBasis` sizes both by the largest frame, so the cover is drawn at half the unfolded
+device as DeviceHub draws it. Corner radii come from `capabilities.plist`'s per-corner values
+(`screenCornerRadii`), because the cover is rounded outside and nearly square at the hinge.
+
+#### Rotation is the physical orientation
+
+`ChromeData.streamRotation` is the way the device is **held** — `devicectl device orientation get`
+(`PhysicalOrientation`) — plus the lit panel's native turn (the unfolded panel is drawn turned 270, so
+upright shows it turned 90). The glass turns with the body, as in DeviceHub; whether the picture stands up
+is the app's business. Every read and write source measured, including the ones rejected:
+[`contributing/ios-orientation-sources.md`](../../contributing/ios-orientation-sources.md).
+
+- **devicectl's `currentOrientation` on a display is the UI's orientation, not the device's**, and does not
+  move on the home screen however the device is turned. Do not build rotation on it.
+- **Rotate is a quarter turn from a fresh reading** (`direction: 'clockwise'`), sent as the helper's
+  `orient` with DeviceHub's labels and confirmed by reading back. Purple and `devicectl … orientation set`
+  do nothing on the Duo (measured).
+- **Single-panel devices are on the same model, through Purple** (`rotation-helper`, see below for its
+  inverted names; `PURPLE_ARGS` maps them). The orientation is **read on every host**, at a session's boot
+  and before each turn, and reported as read — never reset, so a reload or a second viewer joins the device
+  where it is. **An Xcode 26 host's devicectl does not see simulators**, so there it is read inside the
+  simulator: `guest-helper --orientation`, one backboardd MIG call (`_BKSHIDGetNonFlatDeviceOrientation`),
+  0.33–0.42 s through `simctl spawn` (measured, iOS 26.5, all four Purple turns). The source is chosen by the
+  host's Xcode, not tried in turn: on iOS 27.1 backboardd's value did not follow a DeviceHub turn, so it would
+  answer portrait for a device that is not. **The helper is renamed for this** — it was `duo-helper` while
+  it did only the Duo's input.
+- **What it stands up, and why.** Only a device with nothing to report — no reading and nothing remembered
+  (`PhysicalOrientation.note`, for a host where neither source answers: the helper is arm64-only); **every
+  run's boot** (`runReset`), so a flow replays from the same orientation whatever a person left; and a
+  session with no frame, which cannot be told the turn and whose viewer draws the device upright. A
+  per-device memory, not a per-session one: per session is #910's shape, which the design review found. A
+  device is read every time rather than marked unreadable after a failure — one failure right after a boot
+  otherwise kept it on memory for the agent's life (review finding).
+- **An older viewer's `landscape` target means 270** (`landscapeLeft`) on a single-panel device, because
+  that viewer draws landscape as 270; met only there. Meeting it with either landscape — the Duo's rule —
+  would show the device upside down in that viewer.
+- Under vitest the default `PhysicalOrientation` rejects every read (no source answers), so a suite never
+  reaches the host's devicectl or spawns into a simulator.
 
 ---
 
@@ -813,8 +948,10 @@ already done, so the dashboard interrupts rather than re-colours.
 
 - **`booted` on `DeviceState` is a cache, not the truth.** `initDeviceStates` clears it on
   `agent:registered`, which is every *reconnect*. Reading it as liveness shipped a regression twice
-  in one PR. The wire path uses `deviceFor` and the capability path `soleLiveDeviceId`; both ask
-  simctl before believing a device is down. The other six capability entry points still do not (#646).
+  in one PR. The wire path uses `deviceFor` and every capability entry point that can await uses
+  `soleLiveDeviceId` / `soleLiveDeviceState`; both ask simctl before believing a device is down (#646).
+  `stream()` is the one left on the cache, because it cannot await without changing `DeviceAgent` —
+  the comment on `soleDeviceState` says what that costs.
 - **Tests must never reach the real filter.** `arm()` runs on every boot, so a suite that boots a
   mock device was rewriting the host's live filter configuration once per boot test on any machine
   with tapflow's extension installed — silently, because the class *reports* a missing container app

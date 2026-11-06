@@ -7,15 +7,15 @@
 // the failure mode this whole package was built to remove.
 
 import type {
-  AgentRegister, AgentRegistered, AgentResourceReport, AgentToBrowser, AgentsList, AgentsListed,
+  AgentDevices, AgentDevicesApplied, AgentRegister, AgentRegistered, AgentResourceReport, AgentToBrowser, AgentsList, AgentsListed,
   AppClearState, AppClearStateDone, AppClearStateError, AppInstallDone, AppInstallError, AppInstallToAgent,
   AppInstallToRelay, AppLaunchDone, AppLaunchError, AppLaunchToAgent, AppLaunchToRelay, BrowserInbound,
   BrowserToRelay, ClipboardData, ClipboardError, ClipboardRead, ClipboardWrite, ClipboardWriteDone,
   NetworkError, NetworkSet, NetworkState, NetworkStatePayload,
-  DeviceBoot, DeviceBootError, DeviceBooting, DeviceReady, DeviceShutdown, DeviceShutdownDone,
+  DeviceBoot, DeviceBootError, DeviceBootWaiting, DeviceBooting, DeviceLease, DeviceLeased, DeviceLeaseRefused, DeviceReady, DeviceShutdown, DeviceShutdownDone,
   DeviceShutdownError, GenericError,
   InputButton, InputDone, InputError, InputKey, InputKeyboardToggle, InputPinchEnd, InputPinchMove,
-  InputPinchStart, InputRotate, InputTouchEnd, InputTouchMove, InputTouchStart, InputType, InputTypeDone,
+  InputPinchStart, InputRotate, InputTouchCancel, InputTouchEnd, InputTouchMove, InputTouchStart, InputType, InputTypeDone,
   InputTypeError, KeyboardToggled, OpenUrl, OpenUrlDone, OpenUrlError, RelayOutbound, ScreenshotDone,
   ScreenshotError, ScreenshotRequest, SessionAgentAway, SessionChrome, SessionDeviceInfo, SessionEnd,
   SessionJoined, SessionLeave, SessionRebound, SessionStart, SessionTerminated, StreamRegister,
@@ -23,7 +23,7 @@ import type {
   StreamRegistered, StreamRequestIdr, UiTreeError, UiTreeRequest, UiTreeResponse,
   NetworkRequestState,
   InputPosture, DevicePostures,
-  WatchStart, WatchStop, WatchStarted, WatchRefused, WatchHolderLeft, WatchEnded,
+  WatchStart, WatchStop, WatchStarted, WatchRefused, WatchHolderLeft, WatchEnded, WatchAction, SessionActivity,
 } from './index.js'
 
 // ── must NOT compile ─────────────────────────────────────────────────────────
@@ -83,8 +83,9 @@ export const relayCannotOriginateKeyboard: RelayOutbound = { type: 'keyboard:tog
 export const inboundFromAgent: BrowserInbound = { type: 'input:done', sessionId: 's', requestId: 'rq' }
 export const inboundFromRelay: BrowserInbound = { type: 'error', sessionId: 's', message: 'x', reason: 'session-busy' }
 
-// @ts-expect-error - sessionId is required on every one of the twelve forward-only messages
-export const forwardWithoutSession: AgentToBrowser = { type: 'app:install-done' }
+// @ts-expect-error - sessionId is required on every forward-only message. `device:booting` because sessionId is its only
+// field: a message with another required field would keep this error for that field alone.
+export const forwardWithoutSession: AgentToBrowser = { type: 'device:booting' }
 
 // The shape an agent actually sends for the three shared messages the relay also replays. `sessionId`
 // is optional on the shared declaration because the replay omits it, so this direction cannot reject
@@ -125,6 +126,7 @@ export const errorWithFreeReason: RelayOutbound = { type: 'input:error', session
 // `scripts/__tests__/protocolMessageNames.test.mjs` asserts every message interface has a line here —
 // a guard you can forget one entry of is a guard with 57-of-58 coverage, and the gap is invisible.
 export const _AgentRegistered: AgentRegistered['type'] = 'agent:registered'
+export const _AgentDevicesApplied: AgentDevicesApplied['type'] = 'agent:devices-applied'
 export const _AgentsList: AgentsList['type'] = 'agents:list'
 export const _AgentsListed: AgentsListed['type'] = 'agents:listed'
 export const _AppClearState: AppClearState['type'] = 'app:clear-state'
@@ -165,6 +167,10 @@ export const _ClipboardRead: ClipboardRead['type'] = 'clipboard:read'
 export const _ClipboardWrite: ClipboardWrite['type'] = 'clipboard:write'
 export const _ClipboardWriteDone: ClipboardWriteDone['type'] = 'clipboard:write-done'
 export const _DeviceBoot: DeviceBoot['type'] = 'device:boot'
+export const _DeviceBootWaiting: DeviceBootWaiting['type'] = 'device:boot-waiting'
+export const _DeviceLease: DeviceLease['type'] = 'device:lease'
+export const _DeviceLeased: DeviceLeased['type'] = 'device:leased'
+export const _DeviceLeaseRefused: DeviceLeaseRefused['type'] = 'device:lease-refused'
 export const _DeviceBootError: DeviceBootError['type'] = 'device:boot-error'
 export const _DeviceBooting: DeviceBooting['type'] = 'device:booting'
 export const _DeviceReady: DeviceReady['type'] = 'device:ready'
@@ -183,6 +189,7 @@ export const _InputPinchStart: InputPinchStart['type'] = 'input:pinch:start'
 export const _InputRotate: InputRotate['type'] = 'input:rotate'
 export const _InputPosture: InputPosture['type'] = 'input:posture'
 export const _InputTouchEnd: InputTouchEnd['type'] = 'input:touch:end'
+export const _InputTouchCancel: InputTouchCancel['type'] = 'input:touch:cancel'
 export const _InputTouchMove: InputTouchMove['type'] = 'input:touch:move'
 export const _InputTouchStart: InputTouchStart['type'] = 'input:touch:start'
 export const _InputType: InputType['type'] = 'input:type'
@@ -208,6 +215,7 @@ export const _StreamRequestIdr: StreamRequestIdr['type'] = 'stream:request-idr'
 export const _NetworkRequestState: NetworkRequestState['type'] = 'network:request-state'
 export const _UiTreeRequest: UiTreeRequest['type'] = 'ui:tree:request'
 export const _AgentRegister: AgentRegister['type'] = 'agent:register'
+export const _AgentDevices: AgentDevices['type'] = 'agent:devices'
 export const _AgentResourceReport: AgentResourceReport['type'] = 'agent:resources'
 export const _ScreenshotDone: ScreenshotDone['type'] = 'screenshot:done'
 export const _ScreenshotError: ScreenshotError['type'] = 'screenshot:error'
@@ -220,6 +228,8 @@ export const _WatchStarted: WatchStarted['type'] = 'watch:started'
 export const _WatchRefused: WatchRefused['type'] = 'watch:refused'
 export const _WatchHolderLeft: WatchHolderLeft['type'] = 'watch:holder-left'
 export const _WatchEnded: WatchEnded['type'] = 'watch:ended'
+export const _WatchAction: WatchAction['type'] = 'watch:action'
+export const _SessionActivity: SessionActivity['type'] = 'session:activity'
 
 // ── membership: what a browser may send, and what an agent produces, do not overlap ──────────────
 //

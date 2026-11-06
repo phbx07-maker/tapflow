@@ -29,7 +29,7 @@ vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: v
 const { QASession } = await import('../pages/QASession')
 
 const AGENTS: SessionInfo[] = [{
-  agentName: 'studio-mac', platform: 'ios', capabilities: [],
+  agentName: 'studio-mac', platform: 'ios', capabilities: [], admission: { booting: false, overloaded: false, memoryRefuses: [] },
   devices: [
     { id: 'dev-a', name: 'iPhone 15', platform: 'ios', status: 'booted', osVersion: 'iOS 18.3', sessionId: 'sess-a', busy: true, holder: { kind: 'mcp', user: 'qa@example.test' } },
     { id: 'dev-b', name: 'iPhone SE', platform: 'ios', status: 'booted', osVersion: 'iOS 18.3', sessionId: 'sess-b', busy: true },
@@ -54,5 +54,19 @@ describe('QASession — a device an AI agent is driving', () => {
     expect(driven).toHaveProperty('disabled', true)
     expect(screen.queryByRole('link', { name: /iPhone 15/ })).toBeNull()
     expect(screen.getByRole('button', { name: /iPhone SE/ }).textContent).toContain('In use')
+  })
+})
+
+describe('QASession — no agent for the build', () => {
+  // The platform arrives lowercase; the sentence names it the way the platform does.
+  it('names the platform as iOS', async () => {
+    render(withQuery(
+      <MemoryRouter initialEntries={['/qa?id=7']}>
+        <BreadcrumbProvider><QASession /></BreadcrumbProvider>
+      </MemoryRouter>,
+    ))
+    await vi.waitFor(() => expect(deliver).not.toBeNull())
+    await act(async () => { deliver!({ type: 'agents:listed', sessions: [] }) })
+    expect(await screen.findByText('No agents available for iOS.', { exact: true })).toBeTruthy()
   })
 })

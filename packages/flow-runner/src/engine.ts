@@ -1,6 +1,14 @@
 import type { UIElement } from '@tapflowio/agent-core'
+import type { ChromePayload, LaunchApplied, LaunchOptions } from '@tapflowio/protocol'
 import type { Flow, Selector, Step, ScrollDirection } from './schema.js'
-import { EnvironmentStepError, isEnvironmentStepFailure, TransientQueryError } from './errors.js'
+import { matchSelector } from './selector.js'
+import { suggestSelectors, type SelectorSuggestion } from './suggest.js'
+import { DeviceLacksError, EnvironmentStepError, isEnvironmentStepFailure, TransientQueryError } from './errors.js'
+import { buttonAvailability } from '@tapflowio/protocol/buttons'
+import { unavailableButton, unavailableButtonMessage } from './platformCheck.js'
+
+/** Two fingers, each `[x, y]` normalized 0-1. */
+export type PinchFingers = [[number, number], [number, number]]
 
 // Transport-agnostic device surface the engine drives (DIP): the relay-backed
 // implementation lives in RelayDriver, tests use fakes, and mcp-server adapts
@@ -13,9 +21,33 @@ export interface FlowDriver {
   inputText(text: string): Promise<void>
   pressKey(code: string): Promise<void>
   openUrl(url: string): Promise<void>
-  launchApp(): Promise<void>
+  /**
+   * With options, the app is started fresh with them, or the launch fails; they are never dropped (#1047). Resolves to
+   * the names applied, which can include the relay's per-app defaults; `void` keeps a driver that predates it valid.
+   */
+  launchApp(options?: LaunchOptions): Promise<LaunchApplied | void>
   clearState(appId: string): Promise<void>
   screenshot(signal?: AbortSignal): Promise<Buffer>
+  pressButton(name: string): Promise<void>
+  /** Press at a point, hold it for `durationMs`, release. */
+  longPress(x: number, y: number, durationMs: number): Promise<void>
+  /** Two fingers from `start` to `end` over `durationMs`, moving in steps rather than jumping. */
+  pinch(start: PinchFingers, end: PinchFingers, durationMs: number): Promise<void>
+  /**
+   * The device's chrome, waiting up to `timeoutMs` for one to arrive; `null` when none did. Optional: only an iOS
+   * `pressButton` other than home needs it, and a driver without it runs those flows unchecked, as before.
+   */
+  chrome?(timeoutMs: number): Promise<ChromePayload | null>
+  /**
+   * Turn the device to `orientation` and resolve once its chrome says so, sending nothing when it already does.
+   * Rejects with a `DeviceLacksError` when the device does not report which way it is held.
+   */
+  setOrientation(orientation: 'portrait' | 'landscape', timeoutMs: number): Promise<void>
+  /**
+   * Put the device in its most closed (`folded`) or most open (`unfolded`) posture and resolve once it reports being
+   * there. Rejects with a `DeviceLacksError` when the device has no postures.
+   */
+  setPosture(posture: 'folded' | 'unfolded', timeoutMs: number): Promise<void>
 }
 
 export interface EngineOptions {
@@ -28,7 +60,13 @@ export interface EngineOptions {
    */
   captureLastScreen?: boolean
   /** Told as each step starts and ends — the run's video marks its timeline with them. Must not throw. */
-  onStep?: (mark: { index: number; name: string; phase: 'start' | 'end'; status?: 'passed' | 'failed' }) => void
+  /** `label`, on a step's start, is its name as watchers may see it (`activityLabel`). */
+  onStep?: (mark: { index: number; name: string; phase: 'start' | 'end'; status?: 'passed' | 'failed'; label?: string }) => void
+  /**
+   * The device's platform (`ios`, `android`). With it, a flow pressing a button the device lacks is refused before its
+   * first step instead of answered with a press that did nothing (`failedBeforeRun`). Without it, nothing is checked.
+   */
+  platform?: string
 }
 
 export interface StepResult {
@@ -37,7 +75,12 @@ export interface StepResult {
   status: 'passed' | 'failed' | 'skipped'
   durationMs: number
   message?: string
+  /** A `tapOn` that matched nothing or several: lines to try instead, from the screen it failed on (B2). Each taps
+   *  exactly the element it names on that screen. Absent when nothing on it was close. */
+  suggestions?: SelectorSuggestion[]
 }
+
+export type { SelectorSuggestion }
 
 export interface FlowResult {
   name: string
@@ -56,6 +99,17 @@ export interface FlowResult {
    * (CLI, MCP) never branch on prose.
    */
   failureKind?: 'environment' | 'product'
+  /**
+   * The flow was refused before any step reached the device, because of what the flow asks for — a button this
+   * device lacks. Environmental for the exit code, but **the device is not suspect**: a `--parallel` worker leaves a
+   * device after an environment failure, and must not leave a healthy one over a flow that could never run on it.
+   */
+  failedBeforeRun?: true
+  /**
+   * A step asked for something this device cannot do (`DeviceLacksError`) — a posture on a device that does not
+   * fold. Environmental, and like `failedBeforeRun` it does not make the device suspect.
+   */
+  deviceLacks?: true
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000
@@ -107,10 +161,30 @@ function describeSelector(sel: Selector): string {
   return parts.join(', ')
 }
 
+// What a run record and a failure message show. Argument values are shown, since they are what makes this launch
+// differ from a plain one; env values never are, because env is where a flow is told to put a secret.
+function describeLaunchOptions(opts: LaunchOptions): string {
+  const args = Object.entries(opts.arguments ?? {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`)
+  const env = Object.keys(opts.env ?? {}).map((k) => `${k}=***`)
+  return [...args, ...(env.length > 0 ? [`env ${env.join(', ')}`] : [])].join(', ')
+}
+
+// The step's own options, then the keys the relay's per-app defaults added (names only: their values are not sent
+// back, and a run record must not depend on reading the relay's config to be understood). The relay keeps a step name
+// to 500 characters, so a launch with dozens of long keys loses the last of them there.
+function describeLaunch(options: LaunchOptions | undefined, applied: LaunchApplied | void): string {
+  const own = options ? describeLaunchOptions(options) : ''
+  const args = applied ? applied.arguments.filter((k) => !Object.hasOwn(options?.arguments ?? {}, k)) : []
+  const env = applied ? applied.env.filter((k) => !Object.hasOwn(options?.env ?? {}, k)) : []
+  const config = [...args, ...(env.length > 0 ? [`env ${env.join(', ')}`] : [])].join(', ')
+  const parts = [own, config ? `config: ${config}` : ''].filter(Boolean).join('; ')
+  return parts ? `launchApp(${parts})` : 'launchApp'
+}
+
 function describeStep(step: Step): string {
   switch (step.type) {
     case 'clearState': return step.appId ? `clearState(${step.appId})` : 'clearState'
-    case 'launchApp': return 'launchApp'
+    case 'launchApp': return describeLaunch(step.options, undefined)
     case 'tapOn': return `tapOn(${describeSelector(step.selector)})`
     case 'inputText': return `inputText("${step.text}")`
     case 'pressKey': return `pressKey(${step.code})`
@@ -119,7 +193,32 @@ function describeStep(step: Step): string {
     case 'openUrl': return `openUrl(${step.url})`
     case 'assertVisible': return `assertVisible(${describeSelector(step.selector)})`
     case 'assertNotVisible': return `assertNotVisible(${describeSelector(step.selector)})`
+    case 'pressButton': return `pressButton(${step.name})`
+    case 'longPressOn': return `longPressOn(${describeSelector(step.selector)}, ${step.durationMs}ms)`
+    case 'pinch': return `pinch(${Array.isArray(step.on) ? `[${step.on.join(',')}]` : describeSelector(step.on)}, ×${step.scale})`
+    case 'setOrientation': return `setOrientation(${step.orientation})`
+    case 'setPosture': return `setPosture(${step.posture})`
   }
+}
+
+/**
+ * A step's name as the watchers of a session may see it (A2) — the whole team, live. Unlike `describeStep`, which
+ * JUnit, video marks and `run_flow`'s results keep using, it drops what a flow types (`inputText`), the URL it opens
+ * (a deep link can carry a token) and a key that types a character. Keep the key rule in step with the relay's
+ * `keyForWatchers`.
+ */
+export function activityLabel(step: Step): string {
+  switch (step.type) {
+    case 'inputText': return `inputText (${[...step.text].length} chars)`
+    case 'openUrl': return 'openUrl'
+    case 'pressKey': return `pressKey(${typesCharacter(step.code) ? 'character' : step.code})`
+    default: return describeStep(step)
+  }
+}
+
+function typesCharacter(code: string): boolean {
+  return /^(Key[A-Z]|Digit\d|Numpad\d|Numpad(Add|Subtract|Multiply|Divide|Decimal|Comma|Equal|ParenLeft|ParenRight|Hash|Star)|Space|Minus|Equal|Bracket(Left|Right)|Backslash|Semicolon|Quote|Backquote|Comma|Period|Slash|IntlBackslash|IntlRo|IntlYen)$/.test(code)
+    || code.length === 1
 }
 
 function normalizeTimeoutMs(value: number, label: string): number {
@@ -133,38 +232,11 @@ function normalizeTimeoutMs(value: number, label: string): number {
   return rounded
 }
 
-// Selector resolution: explicit id → identifier only; explicit label → exact then partial; bare text →
-// exact identifier, then exact label, then partial label. role then narrows by element kind, and index
-// (0-based) picks one of the remaining matches — so a label shared by e.g. a button and its inner text
-// can be disambiguated with { label, role: button }, and a label-less row with { role: cell, index }.
-export function matchSelector(tree: UIElement[], sel: Selector): UIElement[] {
-  let pool: UIElement[]
-  if (sel.text !== undefined) {
-    const byId = tree.filter((e) => e.identifier === sel.text)
-    const exact = tree.filter((e) => e.label === sel.text)
-    pool = byId.length > 0
-      ? byId
-      : exact.length > 0
-        ? exact
-        : tree.filter((e) => sel.text !== undefined && sel.text.length > 0 && e.label.includes(sel.text))
-  } else {
-    pool = tree
-    if (sel.id !== undefined) pool = pool.filter((e) => e.identifier === sel.id)
-    if (sel.label !== undefined) {
-      const label = sel.label
-      const exact = pool.filter((e) => e.label === label)
-      pool = exact.length > 0 ? exact : pool.filter((e) => e.label.includes(label))
-    }
-  }
-  if (sel.role !== undefined) pool = pool.filter((e) => e.role === sel.role)
-  if (sel.index !== undefined) {
-    const el = pool[sel.index]
-    return el ? [el] : []
-  }
-  return pool
-}
+export { matchSelector } from './selector.js'
 
-class StepFailure extends Error {}
+class StepFailure extends Error {
+  suggestions?: SelectorSuggestion[]
+}
 
 // Query the tree, surfacing a transient failure (foreground race, idle timeout, agent/network blip)
 // so the polling caller keeps waiting until its deadline. Permanent failures propagate and fail now.
@@ -174,12 +246,24 @@ async function queryOrRetry(
   driver: FlowDriver,
   deadline: number,
 ): Promise<{ tree: UIElement[] } | { transient: TransientQueryError }> {
+  const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now()))
   try {
-    return { tree: await driver.queryUITree(AbortSignal.timeout(Math.max(1, deadline - Date.now()))) }
+    return { tree: await driver.queryUITree(signal) }
   } catch (e) {
-    if (e instanceof TransientQueryError) return { transient: e }
+    if (e instanceof TransientQueryError) {
+      if (signal.aborted) cutAtDeadline.add(e)
+      return { transient: e }
+    }
     throw e
   }
+}
+
+/** Queries this runner cut off itself because the step's deadline came, not because anything failed. */
+const cutAtDeadline = new WeakSet<TransientQueryError>()
+
+/** A query cut off at the deadline does not replace a real error seen before it. */
+function latestError(prev: TransientQueryError | undefined, next: TransientQueryError): TransientQueryError {
+  return prev && cutAtDeadline.has(next) ? prev : next
 }
 
 function withLastError(base: string, lastError: TransientQueryError | undefined): string {
@@ -198,8 +282,13 @@ function queryDeadlineFailure(base: string, lastError: TransientQueryError | und
 // was seen, the element genuinely never matched, so the deadline stays a
 // StepFailure (product). Both exits — the direct check and the wait below —
 // go through here, since timing decides which one fires and they must agree.
+//
+// A query this runner cut off at the deadline is left out of a product failure's message: it names nothing that went
+// wrong, and read as `last query error: … aborted due to timeout` it sent people after the agent when the selector
+// simply never matched. With no tree seen it stays: then the query never answering is the finding.
 function deadlineError(base: string, lastError: TransientQueryError | undefined, sawTree: boolean): Error {
-  return sawTree ? new StepFailure(withLastError(base, lastError)) : queryDeadlineFailure(base, lastError)
+  if (!sawTree) return queryDeadlineFailure(base, lastError)
+  return new StepFailure(withLastError(base, lastError && cutAtDeadline.has(lastError) ? undefined : lastError))
 }
 
 async function waitForNextPoll(deadline: number, pollIntervalMs: number, base: string, lastError: TransientQueryError | undefined, sawTree: boolean): Promise<void> {
@@ -219,23 +308,35 @@ async function resolveOne(
   const deadline = Date.now() + waitMs
   let lastError: TransientQueryError | undefined
   let sawTree = false
-  for (;;) {
-    const q = await queryOrRetry(driver, deadline)
-    if ('tree' in q) {
-      sawTree = true
-      lastError = undefined // a successful query clears any earlier transient error
-      const matches = matchSelector(q.tree, sel)
-      if (matches.length === 1) return matches[0]
-      if (matches.length > 1) {
-        const described = matches.slice(0, 5).map((m) => `${m.role} "${m.label}"${m.identifier ? ` id=${m.identifier}` : ''}`).join(' | ')
-        throw new StepFailure(`${matches.length} elements match ${describeSelector(sel)} — add an index or a more specific role/label (candidates: ${described})`)
+  // The last screen seen, for suggestions if the step fails on it. A failure with no tree behind it is the
+  // environment's, and has nothing to suggest from.
+  let lastTree: UIElement[] | null = null
+  try {
+    for (;;) {
+      const q = await queryOrRetry(driver, deadline)
+      if ('tree' in q) {
+        sawTree = true
+        lastTree = q.tree
+        lastError = undefined // a successful query clears any earlier transient error
+        const matches = matchSelector(q.tree, sel)
+        if (matches.length === 1) return matches[0]
+        if (matches.length > 1) {
+          const described = matches.slice(0, 5).map((m) => `${m.role} "${m.label}"${m.identifier ? ` id=${m.identifier}` : ''}${m.placeholder ? ` placeholder="${m.placeholder}"` : ''}`).join(' | ')
+          throw new StepFailure(`${matches.length} elements match ${describeSelector(sel)} — add an index or a more specific role/label (candidates: ${described})`)
+        }
+      } else {
+        lastError = latestError(lastError, q.transient)
       }
-    } else {
-      lastError = q.transient
+      const base = `no element matched ${describeSelector(sel)} within ${waitMs / 1000}s`
+      if (Date.now() >= deadline) throw deadlineError(base, lastError, sawTree)
+      await waitForNextPoll(deadline, pollIntervalMs, base, lastError, sawTree)
     }
-    const base = `no element matched ${describeSelector(sel)} within ${waitMs / 1000}s`
-    if (Date.now() >= deadline) throw deadlineError(base, lastError, sawTree)
-    await waitForNextPoll(deadline, pollIntervalMs, base, lastError, sawTree)
+  } catch (e) {
+    if (e instanceof StepFailure && lastTree) {
+      const suggestions = suggestSelectors(lastTree, sel)
+      if (suggestions.length > 0) e.suggestions = suggestions
+    }
+    throw e
   }
 }
 
@@ -251,7 +352,7 @@ async function waitVisible(driver: FlowDriver, sel: Selector, timeoutMs: number,
       lastError = undefined // a successful query clears any earlier transient error
       if (matchSelector(q.tree, sel).length > 0) return
     } else {
-      lastError = q.transient
+      lastError = latestError(lastError, q.transient)
     }
     const base = `no element matched ${describeSelector(sel)} within ${waitMs / 1000}s`
     if (Date.now() >= deadline) throw deadlineError(base, lastError, sawTree)
@@ -272,7 +373,7 @@ async function waitNotVisible(driver: FlowDriver, sel: Selector, timeoutMs: numb
       if (matchSelector(q.tree, sel).length === 0) return
     } else {
       // A transient failure means we can't confirm the element is gone — keep polling, don't return.
-      lastError = q.transient
+      lastError = latestError(lastError, q.transient)
     }
     const base = `element ${describeSelector(sel)} is still visible after ${waitMs / 1000}s`
     if (Date.now() >= deadline) throw deadlineError(base, lastError, sawTree)
@@ -280,7 +381,102 @@ async function waitNotVisible(driver: FlowDriver, sel: Selector, timeoutMs: numb
   }
 }
 
-async function executeStep(step: Step, flow: Flow, driver: FlowDriver, timeoutMs: number, pollIntervalMs: number): Promise<void> {
+/**
+ * After `launchApp`, wait for the app's first screen before the next step. A coordinate step sent before that —
+ * `scroll`, `swipe`, `inputText`, `pressKey` — is acknowledged by the agent and dropped by the app, so it passed
+ * while doing nothing and the flow failed one step later under the wrong name (seen on iOS: `scroll` right after
+ * `launchApp`, 5 of 5). Selector steps never had this problem: they poll.
+ *
+ * **Ready is the tree's structure holding still for `SETTLE_MS`**, not the first tree that reads. An app that draws
+ * its own splash answers with the splash first — measured on a Flutter iOS app: one element, then the real screen
+ * 45–270 ms later — so a single read cannot tell the two apart. The structure is each element's role, label and
+ * identifier, in order: frames are left out because an animating screen moves them forever. An empty tree is a
+ * structure like any other, so a game, a canvas or a WebView-only screen is ready once it has read empty for a
+ * second, instead of waiting out the timeout.
+ *
+ * It rests on what the agents promise (see `DeviceAgent.queryUITree`): a read fails until the launched app's UI is
+ * up (iOS), or the launch reply already waited for the first frame (Android). An agent that answered an empty tree
+ * before then would read as settled.
+ *
+ * **Best effort: it never fails the step.** A screen whose labels keep changing (a carousel, a running clock) never
+ * holds still, so no new read starts once `SETTLE_CAP_MS` has passed since the first successful read; the one in
+ * flight still counts. A query that fails is the next
+ * step's to report, as it was before. A splash that holds still for longer than `SETTLE_MS` still reads as ready.
+ */
+async function waitForScreen(driver: FlowDriver, timeoutMs: number, pollIntervalMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  let shape: string | undefined
+  // When this structure was first read. Not the previous read's time: iOS reads land ~550 ms apart, so requiring
+  // SETTLE_MS between two consecutive reads would never be met there.
+  let shapeSince = 0
+  let settleBy = deadline
+  try {
+    for (;;) {
+      const started = Date.now()
+      // Bounded by the step's deadline, not the cap: the cap only decides whether to start another read. Cutting a
+      // read at the cap would abort every confirming read on a device whose dump takes close to it (~2.5 s on an
+      // emulator), and a screen that holds still would always wait the full cap there.
+      const q = await queryOrRetry(driver, deadline)
+      const now = Date.now()
+      // A failed read neither confirms nor resets: on iOS it means "not up yet", and on Android one costs a dump.
+      if ('tree' in q) {
+        if (shape === undefined) settleBy = Math.min(deadline, now + SETTLE_CAP_MS)
+        const next = screenShape(q.tree)
+        if (next !== shape) {
+          shape = next
+          shapeSince = now
+        } else if (now - shapeSince >= SETTLE_MS) {
+          return
+        }
+      }
+      if (now >= settleBy) return
+      // The poll interval counts from the read's start: an Android dump alone takes ~2.5 s.
+      await delay(Math.min(Math.max(0, pollIntervalMs - (now - started)), settleBy - now))
+    }
+  } catch {
+    // Not this step's to report, permanent errors included. `launchApp` never read the tree before, so failing
+    // here would fail flows that use no selector on any agent whose tree is unusable — one predating the frame
+    // clipping answers `invalid response shape`, permanently. A session that is really gone fails the next step,
+    // which names it the same way.
+  }
+}
+
+const SETTLE_MS = 1000
+const SETTLE_CAP_MS = 3 * SETTLE_MS
+
+// JSON, not a joined string: a label containing the separator would make two different screens equal.
+function screenShape(tree: UIElement[]): string {
+  return JSON.stringify(tree.map((e) => [e.role, e.label, e.identifier ?? '']))
+}
+
+// Fingers keep this far inside the screen's edge; an edge pixel is often the system's own gesture area.
+const PINCH_EDGE = 0.02
+// The wider of the two spacings, as a half-width. Spread out further and a recogniser gains nothing.
+const PINCH_WIDE_HALF = 0.3
+// The narrower one may not close past this: two touches that near can be read as one.
+const PINCH_NARROW_HALF = 0.02
+
+/**
+ * Two fingers mirrored about `center` whose spacing changes by exactly `scale`. The scale is what the flow means, so it
+ * is kept; the spacing is what adapts — the axis with more room, as wide as that room allows up to
+ * `PINCH_WIDE_HALF`. `null` when even that cannot fit the narrower spacing, which only a center at a corner reaches.
+ */
+function pinchFingers(center: [number, number], scale: number): { start: PinchFingers; end: PinchFingers } | null {
+  const [cx, cy] = center
+  const roomX = Math.min(cx - PINCH_EDGE, 1 - PINCH_EDGE - cx)
+  const roomY = Math.min(cy - PINCH_EDGE, 1 - PINCH_EDGE - cy)
+  const alongX = roomX >= roomY
+  const wide = Math.min(PINCH_WIDE_HALF, alongX ? roomX : roomY)
+  const narrow = wide / Math.max(scale, 1 / scale)
+  if (narrow < PINCH_NARROW_HALF) return null
+  const fingers = (half: number): PinchFingers => alongX
+    ? [[round4(cx - half), cy], [round4(cx + half), cy]]
+    : [[cx, round4(cy - half)], [cx, round4(cy + half)]]
+  return scale > 1 ? { start: fingers(narrow), end: fingers(wide) } : { start: fingers(wide), end: fingers(narrow) }
+}
+
+// Resolves to what a launch applied; every other step to nothing.
+async function executeStep(step: Step, flow: Flow, driver: FlowDriver, timeoutMs: number, pollIntervalMs: number): Promise<LaunchApplied | void> {
   switch (step.type) {
     case 'clearState': {
       // `parseFlow` rejects the bare form without a flow-level appId, but `runFlow` is exported and does not
@@ -292,7 +488,12 @@ async function executeStep(step: Step, flow: Flow, driver: FlowDriver, timeoutMs
       await driver.clearState(appId)
       return
     }
-    case 'launchApp': return driver.launchApp()
+    case 'launchApp': {
+      const applied = await driver.launchApp(step.options)
+      // Never throws: an app that dies on a default fails the next step, and this one's name already says which.
+      await waitForScreen(driver, timeoutMs, pollIntervalMs)
+      return applied
+    }
     case 'tapOn': {
       const el = await resolveOne(driver, step.selector, timeoutMs, pollIntervalMs)
       return driver.tap(round4(el.frame.x + el.frame.width / 2), round4(el.frame.y + el.frame.height / 2))
@@ -307,35 +508,108 @@ async function executeStep(step: Step, flow: Flow, driver: FlowDriver, timeoutMs
     case 'openUrl': return driver.openUrl(step.url)
     case 'assertVisible': return waitVisible(driver, step.selector, timeoutMs, pollIntervalMs)
     case 'assertNotVisible': return waitNotVisible(driver, step.selector, timeoutMs, pollIntervalMs)
+    case 'pressButton': return driver.pressButton(step.name)
+    case 'longPressOn': {
+      const el = await resolveOne(driver, step.selector, timeoutMs, pollIntervalMs)
+      return driver.longPress(round4(el.frame.x + el.frame.width / 2), round4(el.frame.y + el.frame.height / 2), step.durationMs)
+    }
+    case 'pinch': {
+      let center: [number, number]
+      if (Array.isArray(step.on)) center = step.on
+      else {
+        const el = await resolveOne(driver, step.on, timeoutMs, pollIntervalMs)
+        center = [round4(el.frame.x + el.frame.width / 2), round4(el.frame.y + el.frame.height / 2)]
+      }
+      const path = pinchFingers(center, step.scale)
+      if (!path) throw new StepFailure(`the pinch center [${center.join(', ')}] is too close to the edge of the screen to fit two fingers changing their spacing ×${step.scale} — pinch on a point further in`)
+      return driver.pinch(path.start, path.end, step.durationMs)
+    }
+    case 'setOrientation': return driver.setOrientation(step.orientation, timeoutMs)
+    case 'setPosture': return driver.setPosture(step.posture, timeoutMs)
   }
+}
+
+/**
+ * A flow refused before its first step: the step that could not run is `failed`, every other `skipped`, and nothing
+ * reached the device. Exported so the CLI can refuse a flow the same way before a device is even chosen.
+ */
+export function refusedFlow(flow: Flow, index: number, message: string, options: { beforeRun: boolean }): FlowResult {
+  const failed = describeStep(flow.steps[index]!)
+  return {
+    name: flow.name,
+    ...(flow.file !== undefined ? { file: flow.file } : {}),
+    status: 'failed',
+    steps: flow.steps.map((step, i) => i === index
+      ? { index: i, name: failed, status: 'failed', durationMs: 0, message }
+      : { index: i, name: describeStep(step), status: 'skipped', durationMs: 0 }),
+    durationMs: 0,
+    failureMessage: `${failed}: ${message}`,
+    failureKind: 'environment',
+    ...(options.beforeRun ? { failedBeforeRun: true as const } : {}),
+  }
+}
+
+/** The refusal for a button this device lacks, or `null` to run. See `unavailableButton`. */
+async function refuseButtons(flow: Flow, driver: FlowDriver, platform: string, timeoutMs: number): Promise<FlowResult | null> {
+  let verdict = unavailableButton(flow, platform)
+  if (verdict === 'needs-chrome') {
+    if (!driver.chrome) return null
+    // The step that could not be checked, not merely the first press: a `home` before it was never in question.
+    const index = flow.steps.findIndex((s) => s.type === 'pressButton' && buttonAvailability(platform, s.name) === 'unknown')
+    // The device's fault rather than the flow's, so neither refusal below is marked `beforeRun`: a device that never
+    // describes itself, or whose session went while it was asked, may be one to leave. Returned rather than thrown, so
+    // the run records this flow and goes on to the next, as a step's failure would.
+    let chrome
+    try {
+      chrome = await driver.chrome(timeoutMs)
+    } catch (e) {
+      return refusedFlow(flow, index, `whether the device can press this could not be checked: ${e instanceof Error ? e.message : String(e)}`, { beforeRun: false })
+    }
+    if (chrome === null) {
+      return refusedFlow(flow, index, `the device did not report its buttons within ${timeoutMs / 1000}s, so whether it can press this cannot be checked`, { beforeRun: false })
+    }
+    verdict = unavailableButton(flow, platform, chrome)
+  }
+  if (verdict === null || verdict === 'needs-chrome') return null
+  return refusedFlow(flow, verdict.index, unavailableButtonMessage(verdict, platform), { beforeRun: true })
 }
 
 export async function runFlow(flow: Flow, driver: FlowDriver, options: EngineOptions = {}): Promise<FlowResult> {
   const timeoutMs = normalizeTimeoutMs(options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS, 'default timeout')
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
+  if (options.platform !== undefined) {
+    const refused = await refuseButtons(flow, driver, options.platform, timeoutMs)
+    if (refused) return refused
+  }
   const started = Date.now()
   const steps: StepResult[] = []
   let failureMessage: string | undefined
   let failureKind: 'environment' | 'product' | undefined
+  let deviceLacks = false
   let failureScreenshot: Buffer | undefined
 
   for (const [index, step] of flow.steps.entries()) {
-    const name = describeStep(step)
+    const started = describeStep(step)
     if (failureMessage !== undefined) {
-      steps.push({ index, name, status: 'skipped', durationMs: 0 })
+      steps.push({ index, name: started, status: 'skipped', durationMs: 0 })
       continue
     }
     const stepStart = Date.now()
-    options.onStep?.({ index, name, phase: 'start' })
+    options.onStep?.({ index, name: started, phase: 'start', label: activityLabel(step) })
     try {
-      await executeStep(step, flow, driver, timeoutMs, pollIntervalMs)
+      const applied = await executeStep(step, flow, driver, timeoutMs, pollIntervalMs)
+      // Known only once the launch answers, so the start mark carries the name without the relay's defaults.
+      const name = step.type === 'launchApp' && applied ? describeLaunch(step.options, applied) : started
       steps.push({ index, name, status: 'passed', durationMs: Date.now() - stepStart })
       options.onStep?.({ index, name, phase: 'end', status: 'passed' })
     } catch (e) {
+      const name = started
       const message = e instanceof Error ? e.message : String(e)
       failureMessage = `${name}: ${message}`
       if (failureKind === undefined) failureKind = isEnvironmentStepFailure(e) ? 'environment' : 'product'
-      steps.push({ index, name, status: 'failed', durationMs: Date.now() - stepStart, message })
+      if (e instanceof DeviceLacksError) deviceLacks = true
+      const suggestions = e instanceof StepFailure ? e.suggestions : undefined
+      steps.push({ index, name, status: 'failed', durationMs: Date.now() - stepStart, message, ...(suggestions ? { suggestions } : {}) })
       options.onStep?.({ index, name, phase: 'end', status: 'failed' })
       failureScreenshot = await captureScreenshot(driver, FAILURE_SCREENSHOT_TIMEOUT_MS)
     }
@@ -355,6 +629,7 @@ export async function runFlow(flow: Flow, driver: FlowDriver, options: EngineOpt
   if (flow.file !== undefined) result.file = flow.file
   if (failureMessage !== undefined) result.failureMessage = failureMessage
   if (failureKind !== undefined) result.failureKind = failureKind
+  if (deviceLacks) result.deviceLacks = true
   if (failureScreenshot !== undefined) result.failureScreenshot = failureScreenshot
   return result
 }

@@ -1,6 +1,8 @@
 import { parse as parseYaml } from 'yaml'
 import { ValidationError } from '@tapflowio/agent-core'
 import path from 'path'
+import type { LaunchOptions } from '@tapflowio/protocol'
+import { compactLaunchOptions, launchOptionsProblem } from '@tapflowio/protocol/launch'
 
 export interface Selector {
   // Bare-string selector: resolved as exact identifier → exact label → partial label.
@@ -18,7 +20,7 @@ export type ScrollDirection = 'up' | 'down' | 'left' | 'right'
 
 export type Step =
   | { type: 'clearState'; appId?: string }
-  | { type: 'launchApp' }
+  | { type: 'launchApp'; options?: LaunchOptions }
   | { type: 'tapOn'; selector: Selector }
   | { type: 'inputText'; text: string }
   | { type: 'pressKey'; code: string }
@@ -27,16 +29,32 @@ export type Step =
   | { type: 'openUrl'; url: string }
   | { type: 'assertVisible'; selector: Selector }
   | { type: 'assertNotVisible'; selector: Selector }
+  | { type: 'pressButton'; name: string }
+  | { type: 'longPressOn'; selector: Selector; durationMs: number }
+  | { type: 'pinch'; on: Selector | [number, number]; scale: number; durationMs: number }
+  | { type: 'setOrientation'; orientation: 'portrait' | 'landscape' }
+  | { type: 'setPosture'; posture: 'folded' | 'unfolded' }
 
 export interface Flow {
   name: string
   appId?: string
+  tags?: string[]
   steps: Step[]
   file?: string
 }
 
 const SCROLL_DIRECTIONS = new Set<string>(['up', 'down', 'left', 'right'])
 const DEFAULT_SWIPE_DURATION_MS = 300
+// Both platforms recognise a long press at about half a second; twice that leaves room for a busy Mac's timing
+// (#1037). Holding past the threshold changes nothing for an ordinary long press, so the margin costs only time.
+const DEFAULT_LONG_PRESS_MS = 1000
+const DEFAULT_PINCH_MS = 500
+// A hold or a pinch keeps a pointer down for its whole length, and nothing on the agent or the relay lifts one a
+// client left open, so a length is capped at what a test could mean rather than at what a timer can hold.
+const MAX_GESTURE_MS = 60_000
+// Wider than this and the two fingers no longer fit on a screen at a spacing a recogniser reads as two.
+const MIN_PINCH_SCALE = 0.1
+const MAX_PINCH_SCALE = 10
 const MAX_TIMER_MS = 2_147_483_647
 const MAX_TIMEOUT_SECONDS = MAX_TIMER_MS / 1000
 
@@ -44,7 +62,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
-function parseSelector(v: unknown, ctx: string): Selector {
+export function parseSelector(v: unknown, ctx: string): Selector {
   if (typeof v === 'string') {
     if (v.length === 0) throw new ValidationError(`${ctx}: selector must not be empty`)
     return { text: v }
@@ -98,6 +116,14 @@ function parsePoint(v: unknown, ctx: string, key: string): [number, number] {
   return [v[0] as number, v[1] as number]
 }
 
+function parseGestureMs(v: unknown, ctx: string, fallback: number): number {
+  if (v === undefined) return fallback
+  if (typeof v !== 'number' || !Number.isFinite(v) || !(v > 0) || v > MAX_GESTURE_MS) {
+    throw new ValidationError(`${ctx}: "durationMs" must be a positive number no greater than ${MAX_GESTURE_MS}ms`)
+  }
+  return v
+}
+
 function parseStep(raw: unknown, ctx: string): Step {
   if (typeof raw === 'string') {
     if (raw === 'clearState') return { type: 'clearState' }
@@ -115,6 +141,19 @@ function parseStep(raw: unknown, ctx: string): Step {
     case 'clearState': {
       if (typeof value !== 'string' || value.length === 0) throw new ValidationError(`${ctx}: "clearState" takes a bundle id (or use the bare keyword with a flow-level appId)`)
       return { type: 'clearState', appId: value }
+    }
+    case 'launchApp': {
+      // `launchApp:` with nothing after it is YAML null, the same step as the bare keyword.
+      if (value === null) return { type: 'launchApp' }
+      if (!isRecord(value)) throw new ValidationError(`${ctx}: "launchApp" takes { arguments, env } or nothing`)
+      const { arguments: args, env, ...rest } = value
+      const unknownKeys = Object.keys(rest)
+      if (unknownKeys.length > 0) throw new ValidationError(`${ctx}: unknown launchApp keys: ${unknownKeys.join(', ')} (expected arguments, env)`)
+      // The same check the relay and the agents apply, so a flow that loads is one every door accepts.
+      const problem = launchOptionsProblem({ arguments: args, env })
+      if (problem) throw new ValidationError(`${ctx}: launchApp ${problem}`)
+      const options = compactLaunchOptions({ arguments: args, env } as LaunchOptions)
+      return options ? { type: 'launchApp', options } : { type: 'launchApp' }
     }
     case 'tapOn': return { type: 'tapOn', selector: parseSelector(value, ctx) }
     case 'assertVisible': return { type: 'assertVisible', selector: parseSelector(value, ctx) }
@@ -158,6 +197,50 @@ function parseStep(raw: unknown, ctx: string): Step {
       }
       return parsed
     }
+    case 'pressButton': {
+      // Any name: whether the device has the button is the device's question, answered before the run starts
+      // (`unavailableButton`), not one this file can settle.
+      if (typeof value !== 'string' || value.length === 0) throw new ValidationError(`${ctx}: "pressButton" must be a button name like home, back, lock, volume_up`)
+      return { type: 'pressButton', name: value }
+    }
+    case 'longPressOn': {
+      // A duration rides beside the selector under "on", never inside it: `{ label, durationMs }` would change how
+      // a bare string matches (label only, never the identifier) to change how long it is held.
+      if (isRecord(value) && Object.hasOwn(value, 'on')) {
+        const { on, durationMs, ...rest } = value
+        const unknownKeys = Object.keys(rest)
+        if (unknownKeys.length > 0) throw new ValidationError(`${ctx}: unknown longPressOn keys: ${unknownKeys.join(', ')} (expected on, durationMs)`)
+        return { type: 'longPressOn', selector: parseSelector(on, ctx), durationMs: parseGestureMs(durationMs, ctx, DEFAULT_LONG_PRESS_MS) }
+      }
+      if (isRecord(value) && Object.hasOwn(value, 'durationMs')) {
+        throw new ValidationError(`${ctx}: "longPressOn" takes a duration beside the selector — put the selector under "on": { on: <selector>, durationMs }`)
+      }
+      return { type: 'longPressOn', selector: parseSelector(value, ctx), durationMs: DEFAULT_LONG_PRESS_MS }
+    }
+    case 'pinch': {
+      if (!isRecord(value)) throw new ValidationError(`${ctx}: "pinch" must be { on, scale, durationMs? }`)
+      const { on, scale, durationMs, ...rest } = value
+      const unknownKeys = Object.keys(rest)
+      if (unknownKeys.length > 0) throw new ValidationError(`${ctx}: unknown pinch keys: ${unknownKeys.join(', ')} (expected on, scale, durationMs)`)
+      if (on === undefined || on === null) throw new ValidationError(`${ctx}: "on" must be a selector or [x, y]`)
+      // An array is a point and anything else a selector, so the two never compete for one value.
+      const target = Array.isArray(on) ? parsePoint(on, ctx, 'on') : parseSelector(on, ctx)
+      if (typeof scale !== 'number' || !Number.isFinite(scale) || scale < MIN_PINCH_SCALE || scale > MAX_PINCH_SCALE || scale === 1) {
+        throw new ValidationError(`${ctx}: "scale" must be a number from ${MIN_PINCH_SCALE} to ${MAX_PINCH_SCALE}, other than 1 (above 1 spreads the fingers, below 1 closes them)`)
+      }
+      return { type: 'pinch', on: target, scale, durationMs: parseGestureMs(durationMs, ctx, DEFAULT_PINCH_MS) }
+    }
+    case 'setOrientation': {
+      // A target, never "turn it": a toggle repeated is a different result, which a replay may not be (#910).
+      if (value !== 'portrait' && value !== 'landscape') throw new ValidationError(`${ctx}: "setOrientation" must be portrait or landscape`)
+      return { type: 'setOrientation', orientation: value }
+    }
+    case 'setPosture': {
+      // The names the dashboard shows. A posture's id is the platform's and differs between them, so a flow names the
+      // end of the device's list it wants: folded is the most closed posture, unfolded the most open.
+      if (value !== 'folded' && value !== 'unfolded') throw new ValidationError(`${ctx}: "setPosture" must be folded or unfolded`)
+      return { type: 'setPosture', posture: value }
+    }
     default:
       throw new ValidationError(`${ctx}: unknown step "${key}"`)
   }
@@ -172,12 +255,16 @@ export function parseFlow(yamlText: string, file: string): Flow {
   }
   if (!isRecord(doc)) throw new ValidationError(`${file}: flow must be a YAML mapping with a "steps" list`)
 
-  const { name, appId, steps, ...rest } = doc as { name?: unknown; appId?: unknown; steps?: unknown }
+  const { name, appId, tags, steps, ...rest } = doc as { name?: unknown; appId?: unknown; tags?: unknown; steps?: unknown }
   const unknownKeys = Object.keys(rest)
   if (unknownKeys.length > 0) throw new ValidationError(`${file}: unknown top-level keys: ${unknownKeys.join(', ')}`)
   if (name !== undefined && typeof name !== 'string') throw new ValidationError(`${file}: "name" must be a string`)
   if (appId !== undefined && typeof appId !== 'string') throw new ValidationError(`${file}: "appId" must be a string`)
   if (!Array.isArray(steps) || steps.length === 0) throw new ValidationError(`${file}: "steps" must be a non-empty list`)
+  // `--include-tags` and `--exclude-tags` take a comma-separated list, so a tag with a comma in it could never be named.
+  if (tags !== undefined && (!Array.isArray(tags) || tags.some((t) => typeof t !== 'string' || t.trim().length === 0 || t.includes(',')))) {
+    throw new ValidationError(`${file}: "tags" must be a list of non-empty strings without commas`)
+  }
 
   const parsedSteps = steps.map((raw, i) => parseStep(raw, `${file}: steps[${i}]`))
 
@@ -190,6 +277,7 @@ export function parseFlow(yamlText: string, file: string): Flow {
   return {
     name: (name as string | undefined) ?? path.basename(file).replace(/\.ya?ml$/i, ''),
     ...(appId !== undefined ? { appId: appId as string } : {}),
+    ...(tags !== undefined ? { tags: (tags as string[]).map((t) => t.trim()) } : {}),
     steps: parsedSteps,
     file,
   }
