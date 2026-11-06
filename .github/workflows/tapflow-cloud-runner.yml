@@ -1,0 +1,172 @@
+name: Tapflow Cloud Runner (iOS & Android)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Pilih Platform Simulator / Emulator'
+        required: true
+        default: 'ios'
+        type: choice
+        options:
+          - 'ios'
+          - 'android'
+          - 'all'
+      relay_url:
+        description: 'URL Relay Tapflow (WebSocket)'
+        required: true
+        default: 'wss://evotap.evofranklin.org'
+        type: string
+      device_name:
+        description: 'Nama Perangkat (contoh: iPhone 15 / iPhone 16 Pro)'
+        required: false
+        default: 'iPhone 15'
+        type: string
+      duration_minutes:
+        description: 'Durasi Aktif Sesi (Menit, maks 360)'
+        required: true
+        default: '60'
+        type: string
+      agent_token:
+        description: 'Token Autentikasi Agent (opsional)'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  ios-cloud-agent:
+    name: 🍏 iOS Simulator Cloud Runner (macOS)
+    if: inputs.platform == 'ios' || inputs.platform == 'all'
+    runs-on: macos-14
+    timeout-minutes: 360
+
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 🟢 Setup Node.js & pnpm
+        uses: pnpm/action-setup@v3
+        with:
+          version: 9
+
+      - name: ⚙️ Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: 📦 Install Dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: 🔨 Build Tapflow Core & Agents
+        run: pnpm build
+
+      - name: 📱 Siapkan Simulator iOS Apple
+        run: |
+          echo "=== DAFTAR SIMULATOR TERSEDIA ==="
+          xcrun simctl list devices available
+          
+          TARGET_DEVICE="${{ inputs.device_name }}"
+          echo "Mencoba boot simulator: $TARGET_DEVICE"
+          
+          # Boot target device jika ada, atau fallback ke device pertama yang tersedia
+          if xcrun simctl list devices available | grep -q "$TARGET_DEVICE"; then
+            xcrun simctl boot "$TARGET_DEVICE" || true
+          else
+            FIRST_DEVICE=$(xcrun simctl list devices available -j | jq -r '.devices[] | map(select(.isAvailable)) | .[0].udid')
+            echo "Device target tidak ditemukan, menggunakan UDID: $FIRST_DEVICE"
+            xcrun simctl boot "$FIRST_DEVICE" || true
+          fi
+          
+          # Buka Simulator UI
+          open -a Simulator || true
+
+      - name: 🚀 Jalankan Tapflow iOS Agent ke Relay
+        env:
+          TAPFLOW_AGENT_TOKEN: ${{ inputs.agent_token }}
+        run: |
+          echo "Menghubungkan iOS Agent ke Relay: ${{ inputs.relay_url }}"
+          
+          # Start agent in background
+          node packages/cli/bin/tapflow.js agent start \
+            --relay "${{ inputs.relay_url }}" \
+            --platform ios &
+          
+          AGENT_PID=$!
+          echo "Agent berjalan dengan PID: $AGENT_PID"
+          
+          DURATION="${{ inputs.duration_minutes }}"
+          echo "Sesi Cloud Runner aktif selama $DURATION menit..."
+          
+          # Loop keep-alive
+          SECS=$((DURATION * 60))
+          for ((i=0; i<SECS; i+=30)); do
+            if ! kill -0 $AGENT_PID 2>/dev/null; then
+              echo "Agent berhenti mendadak!"
+              exit 1
+            fi
+            sleep 30
+          done
+          
+          echo "Durasi waktu $DURATION menit selesai."
+
+  android-cloud-agent:
+    name: 🤖 Android Emulator Cloud Runner (Ubuntu KVM)
+    if: inputs.platform == 'android' || inputs.platform == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 🟢 Setup Node.js & pnpm
+        uses: pnpm/action-setup@v3
+        with:
+          version: 9
+
+      - name: ⚙️ Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: ☕ Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 📦 Install Dependencies & Build
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: 📱 Jalankan Android Emulator dengan Akselerasi KVM
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          script: |
+            echo "Android Emulator berhasil boot!"
+            adb devices
+            
+            echo "Menghubungkan Android Agent ke Relay: ${{ inputs.relay_url }}"
+            node packages/cli/bin/tapflow.js agent start \
+              --relay "${{ inputs.relay_url }}" \
+              --platform android &
+            
+            AGENT_PID=$!
+            DURATION="${{ inputs.duration_minutes }}"
+            echo "Android Cloud Runner aktif selama $DURATION menit..."
+            
+            SECS=$((DURATION * 60))
+            for ((i=0; i<SECS; i+=30)); do
+              if ! kill -0 $AGENT_PID 2>/dev/null; then
+                echo "Android Agent berhenti!"
+                exit 1
+              fi
+              sleep 30
+            done
